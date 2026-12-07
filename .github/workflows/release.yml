@@ -82,7 +82,7 @@ jobs:
       - name: Install system Qt & packaging dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libegl1 libgl1 libxkbcommon-x11-0 libxcb-cursor0 libdbus-1-3 libfontconfig1 xvfb dpkg-dev
+          sudo apt-get install -y libegl1 libgl1 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xfixes0 libxcb-xinerama0 libdbus-1-3 libfontconfig1 libnss3 xvfb dpkg-dev
 
       - name: Set up Python 3.13
         uses: actions/setup-python@v5
@@ -94,7 +94,9 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller pytest
 
-      - name: Run automated tests (Xvfb)
+      - name: Run automated tests (Headless Qt)
+        env:
+          QT_QPA_PLATFORM: offscreen
         run: xvfb-run -a pytest -v
 
       - name: Build Ubuntu bundle with PyInstaller
@@ -150,7 +152,7 @@ jobs:
           Priority: optional
           Architecture: amd64
           Maintainer: Chotu TPP
-          Depends: libc6, libgl1, libegl1, libxkbcommon-x11-0, libxcb-cursor0, libdbus-1-3, libfontconfig1
+          Depends: libc6, libgl1, libegl1, libxkbcommon-x11-0, libxcb-cursor0, libxcb-icccm4, libxcb-image0, libxcb-keysyms1, libxcb-randr0, libxcb-render-util0, libxcb-shape0, libxcb-xinerama0, libdbus-1-3, libfontconfig1
           Description: AlphaNumeric Pattern Series Generator by Chotu TPP
            High-performance desktop generator for alphanumeric sequences, Knuth-arrow
            expressions, multi-core generation, and chunked SQLite storage.
