@@ -43,7 +43,7 @@ Name: "custom"; Description: "Custom Installation"; Flags: iscustom
 [Components]
 Name: "app"; Description: "AlphaNumeric Pattern Series Generator (Standalone App — Embedded Runtime)"; Types: standard full custom; Flags: fixed
 Name: "vcredist"; Description: "Check & Auto-Install Microsoft VC++ 2015-2022 x64 Runtime (if missing)"; Types: standard full custom
-Name: "source"; Description: "Include Complete Source Code & Automated Tests ({app}\source)"; Types: full
+Name: "source"; Description: "Include Complete Source Code & Automated Tests (in source subfolder)"; Types: full
 Name: "python_deps"; Description: "Check & Auto-Install Python 3.13 + PySide6 & Pip Packages (for Source Code)"; Types: full
 
 [Tasks]
@@ -171,7 +171,7 @@ begin
     MemoText := MemoText + #13#10 + '=== SELECTED COMPONENTS ===' + #13#10;
     MemoText := MemoText + '  - Standalone App (embedded Python + PySide6 + SQLite): YES' + #13#10;
     if WizardIsComponentSelected('source') then
-      MemoText := MemoText + '  - Complete Source Code & Tests ({app}\source): YES' + #13#10
+      MemoText := MemoText + '  - Complete Source Code & Tests (source subfolder): YES' + #13#10
     else
       MemoText := MemoText + '  - Complete Source Code & Tests: NO (select Full or check component to include)' + #13#10;
 
