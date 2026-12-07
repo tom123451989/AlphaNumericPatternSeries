@@ -233,6 +233,11 @@ pytest -v
 
 ### 1. Windows Setup Installer (`dist/AlphaNumericPatternSeries_Setup.exe`)
 The production-ready Windows installer created with Inno Setup 7:
+- **Installation Profiles & Components**:
+  - **Standard Installation**: Installs the Standalone App (`AlphaNumericPatternSeries.exe` with embedded Python 3.13 + PySide6 + SQLite) and checks/installs the Microsoft VC++ x64 Runtime if missing — **zero manual downloads required**.
+  - **Full Developer Installation**: Installs the Standalone App **plus Complete Source Code & Automated Tests (`{app}\source`)**, and automatically checks/installs **Python 3.13 + `pip` packages (`requirements.txt` into `source\.venv`)**.
+  - **Custom Installation**: Pick and choose individual components (Standalone App, VC++ Runtime Check, Source Code, Python 3.13 + Pip Dependencies).
+- **Live System & Dependency Check Page**: Automatically scans your PC during setup and shows exact status for VC++ x64 Runtime and Python 3.x before installing.
 - **Clean Upgrade**: Automatically detects and cleanly closes any running version and replaces older binaries without leaving orphan files.
 - **Database Retention Option**:
   - Automatically detects whether an existing database exists at `%LOCALAPPDATA%\AlphaNumericPatternSeries\series_database.sqlite3`.

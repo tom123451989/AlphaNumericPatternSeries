@@ -125,11 +125,23 @@ jobs:
           cp -r dist/AlphaNumericPatternSeries/* "$DEB_DIR/opt/$PKG_NAME/"
           chmod +x "$DEB_DIR/opt/$PKG_NAME/AlphaNumericPatternSeries"
 
+          mkdir -p "$DEB_DIR/opt/$PKG_NAME/source" "$DEB_DIR/opt/$PKG_NAME/scripts"
+          cp main.py alphanumeric_pattern_series_generator.py requirements.txt README.md "$DEB_DIR/opt/$PKG_NAME/source/"
+          cp -r core database ui tests assets scripts "$DEB_DIR/opt/$PKG_NAME/source/"
+          cp scripts/install_ubuntu.sh "$DEB_DIR/opt/$PKG_NAME/scripts/"
+          chmod 0755 "$DEB_DIR/opt/$PKG_NAME/scripts/install_ubuntu.sh"
+
           cat > "$DEB_DIR/usr/local/bin/$PKG_NAME" << 'EOF'
           #!/bin/bash
           exec /opt/alphanumeric-pattern-series/AlphaNumericPatternSeries "$@"
           EOF
           chmod 0755 "$DEB_DIR/usr/local/bin/$PKG_NAME"
+
+          cat > "$DEB_DIR/usr/local/bin/$PKG_NAME-setup-dev" << 'EOF'
+          #!/bin/bash
+          exec /opt/alphanumeric-pattern-series/scripts/install_ubuntu.sh "$@"
+          EOF
+          chmod 0755 "$DEB_DIR/usr/local/bin/$PKG_NAME-setup-dev"
 
           cp assets/app_icon.png "$DEB_DIR/usr/share/icons/hicolor/256x256/apps/$PKG_NAME.png"
 
@@ -161,6 +173,8 @@ jobs:
           dpkg-deb --build "$DEB_DIR" "dist/AlphaNumericPatternSeries_${VERSION}_Ubuntu_amd64.deb"
 
           cp README.md dist/AlphaNumericPatternSeries/
+          cp -r "$DEB_DIR/opt/$PKG_NAME/source" dist/AlphaNumericPatternSeries/
+          cp -r "$DEB_DIR/opt/$PKG_NAME/scripts" dist/AlphaNumericPatternSeries/
           tar -czf "dist/AlphaNumericPatternSeries_Portable_Ubuntu_x64.tar.gz" -C dist AlphaNumericPatternSeries
 
       - name: Upload Ubuntu Release Assets
@@ -217,9 +231,13 @@ jobs:
 
       - name: Package macOS .dmg installer & portable .zip
         run: |
-          mkdir -p dmg_staging
+          mkdir -p dmg_staging dmg_staging/source
           cp -R "dist/AlphaNumericPatternSeries.app" dmg_staging/
           ln -s /Applications dmg_staging/Applications
+          cp main.py alphanumeric_pattern_series_generator.py requirements.txt README.md dmg_staging/source/
+          cp -R core database ui tests assets scripts dmg_staging/source/
+          cp scripts/install_macos.command "dmg_staging/Install Python & Source Dependencies.command"
+          chmod +x "dmg_staging/Install Python & Source Dependencies.command"
           cp README.md dmg_staging/
           hdiutil create -volname "AlphaNumeric Pattern Series" \
             -srcfolder dmg_staging \
