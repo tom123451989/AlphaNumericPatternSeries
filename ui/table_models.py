@@ -1,0 +1,452 @@
+"""
+Table Models for AlphaNumeric Pattern Series Generator.
+
+Implements high-performance virtual table models using PySide6's QAbstractTableModel.
+Supports instant scrolling, zero-freeze rendering for up to 10,000,000 items,
+latest 50 entries display in descending order (latest at top),
+copy-to-clipboard formatting, and batch inspection.
+"""
+
+from typing import Any, Dict, Generator, List, Optional, Tuple
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
+from core.expression_formatter import format_expression
+
+
+class SpreadsheetTableModel(QAbstractTableModel):
+    """
+    Virtual spreadsheet table model for the main sequence generator.
+    Displays only the latest 50 entries in DESCENDING order so the user
+    sees the latest entry at the top, followed downwards by earlier ones.
+    
+    Columns:
+    0: Sequence (NEXT sequence value)
+    1: Formatted Expression (Expression generated using PREVIOUS sequence value)
+    """
+
+    HEADERS = ["Sequence", "Formatted Expression"]
+    MAX_DISPLAY_ROWS = 50
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.codes: List[str] = []
+        self._total_entries: int = 0
+        self._display_count: int = 0
+
+    def set_codes(self, codes: List[str]) -> None:
+        """
+        Set the generated sequence codes.
+        Length of codes is total_count + 1 (starting code + next codes).
+        The view displays up to the latest 50 entries in descending order.
+        """
+        self.beginResetModel()
+        self.codes = codes
+        self._total_entries = max(0, len(codes) - 1)
+
+        if self._total_entries > self.MAX_DISPLAY_ROWS:
+            self._display_count = self.MAX_DISPLAY_ROWS
+        else:
+            self._display_count = self._total_entries
+
+        self.endResetModel()
+
+    def clear(self) -> None:
+        """
+        Clear all data from the model.
+        """
+        self.beginResetModel()
+        self.codes = []
+        self._total_entries = 0
+        self._display_count = 0
+        self.endResetModel()
+
+    def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
+        if parent.isValid():
+            return 0
+        return self._display_count
+
+    def totalRowCount(self) -> int:
+        """
+        Returns the total number of entries in the full series.
+        """
+        return self._total_entries
+
+    def columnCount(self, parent: QModelIndex = QModelIndex()) -> int:
+        if parent.isValid():
+            return 0
+        return len(self.HEADERS)
+
+    def headerData(self, section: int, orientation: Qt.Orientation, role: int = Qt.ItemDataRole.DisplayRole) -> Any:
+        if role == Qt.ItemDataRole.DisplayRole:
+            if orientation == Qt.Orientation.Horizontal:
+                if 0 <= section < len(self.HEADERS):
+                    return self.HEADERS[section]
+            elif orientation == Qt.Orientation.Vertical:
+                # Displays actual 1-based entry number in descending order (e.g., 1000, 999.. for 1000 entries)
+                return str(self._total_entries - section)
+        elif role == Qt.ItemDataRole.TextAlignmentRole:
+            if orientation == Qt.Orientation.Horizontal:
+                return Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+            else:
+                return Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        return None
+
+    def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole) -> Any:
+        if not index.isValid():
+            return None
+
+        row = index.row()
+        col = index.column()
+
+        if row < 0 or row >= self._display_count:
+            return None
+
+        # Descending entry index (1-based index into codes)
+        # row 0 corresponds to latest entry (self._total_entries)
+        entry_idx = self._total_entries - row
+
+        if role == Qt.ItemDataRole.DisplayRole or role == Qt.ItemDataRole.EditRole:
+            if col == 0:
+                # First column displays NEXT sequence value
+                return self.codes[entry_idx]
+            elif col == 1:
+                # Second column displays COMPLETE expression generated using PREVIOUS sequence value
+                return format_expression(self.codes[entry_idx - 1])
+
+        elif role == Qt.ItemDataRole.TextAlignmentRole:
+            return Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+
+        elif role == Qt.ItemDataRole.ToolTipRole:
+            if col == 0:
+                return f"Entry #{entry_idx}: Sequence = {self.codes[entry_idx]}"
+            else:
+                return f"Entry #{entry_idx}: Expression source = {self.codes[entry_idx - 1]}"
+
+        return None
+
+    def flags(self, index: QModelIndex) -> Qt.ItemFlags:
+        if not index.isValid():
+            return Qt.ItemFlag.NoItemFlags
+        return Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+
+    def get_row(self, row: int) -> Tuple[str, str]:
+        """
+        Return (sequence_code, formatted_expression) for given displayed row index in descending order.
+        Row 0 returns the latest entry.
+        """
+        if 0 <= row < self._display_count:
+            entry_idx = self._total_entries - row
+            return self.codes[entry_idx], format_expression(self.codes[entry_idx - 1])
+        raise IndexError(f"Row {row} out of range (0..{self._display_count - 1})")
+
+    def get_first_sequence(self) -> Optional[str]:
+        if self._total_entries > 0:
+            return self.codes[1]
+        return None
+
+    def get_last_sequence(self) -> Optional[str]:
+        if self._total_entries > 0:
+            return self.codes[-1]
+        return None
+
+    def get_starting_code(self) -> Optional[str]:
+        if self.codes:
+            return self.codes[0]
+        return None
+
+    def iter_entries(self) -> Generator[Tuple[int, str, str], None, None]:
+        """
+        Yields ALL (entry_number, sequence_code, formatted_expression) in the full series in ascending order (1..N).
+        Used for saving to database and full file exports.
+        """
+        for i in range(self._total_entries):
+            seq = self.codes[i + 1]
+            expr = format_expression(self.codes[i])
+            yield (i + 1, seq, expr)
+
+    def iter_displayed_entries(self) -> Generator[Tuple[int, str, str], None, None]:
+        """
+        Yields (entry_number, sequence_code, formatted_expression) for displayed latest entries in descending order.
+        """
+        for r in range(self._display_count):
+            entry_idx = self._total_entries - r
+            seq = self.codes[entry_idx]
+            expr = format_expression(self.codes[entry_idx - 1])
+            yield (entry_idx, seq, expr)
+
+    def get_tsv_for_selection(self, selected_indexes: List[QModelIndex]) -> str:
+        """
+        Generate tab-separated text for selected model indexes in descending order.
+        If no indexes are passed, returns all currently displayed rows (latest 50, descending).
+        """
+        if not selected_indexes:
+            # Return all displayed rows in descending order
+            lines = []
+            for r in range(self._display_count):
+                entry_idx = self._total_entries - r
+                seq = self.codes[entry_idx]
+                expr = format_expression(self.codes[entry_idx - 1])
+                lines.append(f"{seq}\t{expr}")
+            return "\n".join(lines)
+
+        # Group by row
+        rows_dict: Dict[int, Dict[int, str]] = {}
+        for idx in selected_indexes:
+            r = idx.row()
+            c = idx.column()
+            if r not in rows_dict:
+                rows_dict[r] = {}
+            entry_idx = self._total_entries - r
+            val = self.codes[entry_idx] if c == 0 else format_expression(self.codes[entry_idx - 1])
+            rows_dict[r][c] = val
+
+        sorted_rows = sorted(rows_dict.keys())
+        lines = []
+        for r in sorted_rows:
+            cols = rows_dict[r]
+            sorted_cols = sorted(cols.keys())
+            lines.append("\t".join(cols[c] for c in sorted_cols))
+
+        return "\n".join(lines)
+
+
+class BatchSummaryTableModel(QAbstractTableModel):
+    """
+    Table model for displaying the list of generation batches in the Database Viewer.
+    Includes Mantra / Doc Text column.
+    """
+
+    HEADERS = [
+        "Batch ID",
+        "Created At",
+        "Starting Code",
+        "Mantra / Doc Text",
+        "Total Entries",
+        "First Sequence",
+        "Last Sequence",
+    ]
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.batches: List[Dict[str, Any]] = []
+
+    def set_batches(self, batches: List[Dict[str, Any]]) -> None:
+        self.beginResetModel()
+        self.batches = batches
+        self.endResetModel()
+
+    def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
+        if parent.isValid():
+            return 0
+        return len(self.batches)
+
+    def columnCount(self, parent: QModelIndex = QModelIndex()) -> int:
+        if parent.isValid():
+            return 0
+        return len(self.HEADERS)
+
+    def headerData(self, section: int, orientation: Qt.Orientation, role: int = Qt.ItemDataRole.DisplayRole) -> Any:
+        if role == Qt.ItemDataRole.DisplayRole:
+            if orientation == Qt.Orientation.Horizontal:
+                if 0 <= section < len(self.HEADERS):
+                    return self.HEADERS[section]
+            elif orientation == Qt.Orientation.Vertical:
+                return str(section + 1)
+        elif role == Qt.ItemDataRole.TextAlignmentRole:
+            return Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        return None
+
+    def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole) -> Any:
+        if not index.isValid():
+            return None
+
+        row = index.row()
+        col = index.column()
+
+        if row < 0 or row >= len(self.batches):
+            return None
+
+        batch = self.batches[row]
+
+        if role == Qt.ItemDataRole.DisplayRole:
+            if col == 0:
+                return f"#{batch['id']}"
+            elif col == 1:
+                return batch.get("created_at", "")
+            elif col == 2:
+                return batch.get("starting_code", "")
+            elif col == 3:
+                return batch.get("mantra_text", "")
+            elif col == 4:
+                return f"{batch.get('requested_entries', 0):,}"
+            elif col == 5:
+                return batch.get("first_sequence", "")
+            elif col == 6:
+                return batch.get("last_sequence", "")
+
+        elif role == Qt.ItemDataRole.TextAlignmentRole:
+            if col in (0, 4):
+                return Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter
+            return Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+
+        elif role == Qt.ItemDataRole.UserRole:
+            return batch
+
+        return None
+
+    def get_batch_at(self, row: int) -> Optional[Dict[str, Any]]:
+        if 0 <= row < len(self.batches):
+            return self.batches[row]
+        return None
+
+
+class DatabaseEntriesTableModel(QAbstractTableModel):
+    """
+    Table model for displaying the entries of a specific saved batch.
+    Supports both O(1) virtual paginated mode (for up to 1,000,000,000 entries with zero RAM)
+    and explicit entry list mode (for filtered search results).
+    Two columns: Sequence, Formatted Expression.
+    """
+
+    HEADERS = ["Sequence", "Formatted Expression"]
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.entries: List[Dict[str, Any]] = []
+        self._virtual_mode: bool = False
+        self._v_prefix: str = ""
+        self._v_start_num: int = 0
+        self._v_offset: int = 0
+        self._v_count: int = 0
+
+    def set_entries(self, entries: List[Dict[str, Any]]) -> None:
+        self.beginResetModel()
+        self._virtual_mode = False
+        self.entries = entries
+        self._v_offset = 0
+        self._v_count = len(entries)
+        self.endResetModel()
+
+    def set_virtual_page(
+        self, starting_code: str, total_entries: int, page_offset: int, page_size: int
+    ) -> None:
+        """
+        Configure O(1) virtual window [page_offset .. page_offset + page_size)
+        over a batch of any size up to 1,000,000,000 entries without allocating a list.
+        """
+        from core.sequence_generator import split_start_code, letters_to_number
+
+        self.beginResetModel()
+        self.entries = []
+        self._virtual_mode = True
+        self._v_prefix, suffix = split_start_code(starting_code)
+        self._v_start_num = letters_to_number(suffix)
+        self._v_offset = max(0, page_offset)
+        remaining = max(0, total_entries - self._v_offset)
+        self._v_count = min(page_size, remaining)
+        self.endResetModel()
+
+    def _compute_virtual_row(self, row: int) -> Tuple[int, str, str]:
+        from core.sequence_generator import number_to_letters
+
+        k = self._v_offset + row + 1
+        curr_code = f"{self._v_prefix}{number_to_letters(self._v_start_num + k)}"
+        prev_code = f"{self._v_prefix}{number_to_letters(self._v_start_num + k - 1)}"
+        return k, curr_code, format_expression(prev_code)
+
+    def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
+        if parent.isValid():
+            return 0
+        return self._v_count if self._virtual_mode else len(self.entries)
+
+    def columnCount(self, parent: QModelIndex = QModelIndex()) -> int:
+        if parent.isValid():
+            return 0
+        return len(self.HEADERS)
+
+    def headerData(self, section: int, orientation: Qt.Orientation, role: int = Qt.ItemDataRole.DisplayRole) -> Any:
+        if role == Qt.ItemDataRole.DisplayRole:
+            if orientation == Qt.Orientation.Horizontal:
+                if 0 <= section < len(self.HEADERS):
+                    return self.HEADERS[section]
+            elif orientation == Qt.Orientation.Vertical:
+                if self._virtual_mode:
+                    return str(self._v_offset + section + 1)
+                if 0 <= section < len(self.entries):
+                    return str(self.entries[section].get("entry_number", section + 1))
+                return str(section + 1)
+        elif role == Qt.ItemDataRole.TextAlignmentRole:
+            if orientation == Qt.Orientation.Horizontal:
+                return Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+            else:
+                return Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        return None
+
+    def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole) -> Any:
+        if not index.isValid():
+            return None
+
+        row = index.row()
+        col = index.column()
+        total = self.rowCount()
+
+        if row < 0 or row >= total:
+            return None
+
+        if role == Qt.ItemDataRole.DisplayRole:
+            if self._virtual_mode:
+                _, curr_code, expr = self._compute_virtual_row(row)
+                return curr_code if col == 0 else expr
+            entry = self.entries[row]
+            if col == 0:
+                return entry.get("sequence_code", "")
+            elif col == 1:
+                return entry.get("formatted_expression", "")
+
+        elif role == Qt.ItemDataRole.TextAlignmentRole:
+            return Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+
+        return None
+
+    def flags(self, index: QModelIndex) -> Qt.ItemFlags:
+        if not index.isValid():
+            return Qt.ItemFlag.NoItemFlags
+        return Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+
+    def get_row_values(self, row: int) -> Tuple[str, str]:
+        if self._virtual_mode:
+            _, curr_code, expr = self._compute_virtual_row(row)
+            return curr_code, expr
+        entry = self.entries[row]
+        return entry.get("sequence_code", ""), entry.get("formatted_expression", "")
+
+    def get_tsv_for_selection(self, selected_indexes: List[QModelIndex]) -> str:
+        """
+        Generate tab-separated text for selected or all currently displayed page entries.
+        """
+        total = self.rowCount()
+        if not selected_indexes:
+            lines = []
+            for r in range(total):
+                seq, expr = self.get_row_values(r)
+                lines.append(f"{seq}\t{expr}")
+            return "\n".join(lines)
+
+        rows_dict: Dict[int, Dict[int, str]] = {}
+        for idx in selected_indexes:
+            r = idx.row()
+            c = idx.column()
+            if r < 0 or r >= total:
+                continue
+            if r not in rows_dict:
+                rows_dict[r] = {}
+            seq, expr = self.get_row_values(r)
+            rows_dict[r][c] = seq if c == 0 else expr
+
+        sorted_rows = sorted(rows_dict.keys())
+        lines = []
+        for r in sorted_rows:
+            cols = rows_dict[r]
+            sorted_cols = sorted(cols.keys())
+            lines.append("\t".join(cols[c] for c in sorted_cols))
+
+        return "\n".join(lines)

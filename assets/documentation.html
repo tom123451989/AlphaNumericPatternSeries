@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>AlphaNumeric Pattern Series Generator — Complete Documentation</title>
+<style>
+  body { font-family: 'Segoe UI', sans-serif; line-height: 1.6; color: #1e293b; background: #f8fafc; margin: 0; padding: 24px; }
+  .container { max-width: 960px; margin: 0 auto; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 28px 34px; }
+  h1 { color: #0f172a; margin-top: 0; border-bottom: 2px solid #2563eb; padding-bottom: 10px; font-size: 24px; }
+  h2 { color: #1e40af; margin-top: 28px; border-bottom: 1px solid #e2e8f0; padding-bottom: 6px; font-size: 18px; }
+  h3 { color: #334155; margin-top: 18px; font-size: 15px; }
+  .meta { background: #eff6ff; border-left: 4px solid #2563eb; padding: 12px 16px; border-radius: 6px; margin-bottom: 20px; }
+  .tip { background: #f0fdf4; border-left: 4px solid #16a34a; padding: 10px 14px; border-radius: 6px; margin: 14px 0; }
+  .warn { background: #fffbeb; border-left: 4px solid #d97706; padding: 10px 14px; border-radius: 6px; margin: 14px 0; }
+  code { background: #f1f5f9; color: #0369a1; padding: 2px 6px; border-radius: 4px; font-family: 'Cascadia Mono', Consolas, monospace; font-size: 92%; }
+  table { width: 100%; border-collapse: collapse; margin: 14px 0; }
+  th, td { border: 1px solid #cbd5e1; padding: 8px 12px; text-align: left; }
+  th { background: #f1f5f9; color: #0f172a; font-weight: 600; }
+  ul, ol { padding-left: 22px; }
+  li { margin-bottom: 6px; }
+</style>
+</head>
+<body>
+<div class="container">
+  <h1>AlphaNumeric Pattern Series Generator — Complete User Documentation</h1>
+
+  <div class="meta">
+    <b>Application:</b> AlphaNumeric Pattern Series Generator (v1.0.0)<br>
+    <b>Developer:</b> Chotu TPP<br>
+    <b>Platform:</b> Windows 10/11, Ubuntu Linux &amp; macOS (100% Offline Standalone App)<br>
+    <b>GitHub:</b> <a href="https://github.com/tom123451989/AlphaNumericPatternSeries">https://github.com/tom123451989/AlphaNumericPatternSeries</a><br>
+    <b>Maximum Capacity:</b> Up to 1,000,000,000 (1 Billion) entries per batch
+  </div>
+
+  <h2>1. Overview</h2>
+  <p>
+    <b>AlphaNumeric Pattern Series Generator</b> is a high-performance Windows desktop application designed
+    for generating, mathematically formatting, inspecting, exporting, and persistently storing alphanumeric
+    pattern sequences with zero memory bloat.
+  </p>
+
+  <h2>2. Quick Start Guide (For New Users)</h2>
+  <ol>
+    <li><b>Mantra or Doc Text (Optional):</b> Enter any reference text, mantra, or document label in the top box. It is saved automatically in the database across restarts and attached to every batch you save.</li>
+    <li><b>Starting Value:</b> Enter any alphanumeric code ending with English letters (for example: <code>A1JAVRIP</code>, <code>A1A</code>, <code>A1Z</code>, or <code>ABC123XYZ</code>).</li>
+    <li><b>Number of Entries:</b> Choose how many consecutive entries to generate (from <code>1</code> up to <code>1,000,000,000</code>).</li>
+    <li><b>Preview:</b> Verify the live formula in <b>OUTPUT PATTERN PREVIEW</b> before generating.</li>
+    <li><b>Generate Series:</b> Click <b>Generate Series</b> (or press <code>Enter</code>). The spreadsheet shows the latest 50 entries in <i>descending</i> order (newest entry at the top).</li>
+    <li><b>Save Generated Entries to Database:</b> Click this green button to save the batch definition into your local SQLite database.</li>
+  </ol>
+
+  <h2>3. How Sequence Progression &amp; Formatting Work</h2>
+  <p>
+    The generator splits your Starting Value into an unchanged <b>prefix</b> and a trailing alphabetic <b>suffix</b>,
+    then increments the trailing letters using Excel-style bijective base-26 progression (<code>A..Z, AA..AZ, BA..BZ...</code>).
+    Numbers inside the prefix are preserved and never incremented.
+  </p>
+  <p>For Starting Value <code>A1JAVRIP</code>:</p>
+  <table>
+    <tr><th>Entry #</th><th>Column 1: Sequence (Next)</th><th>Column 2: Formatted Expression (Uses Previous Sequence)</th></tr>
+    <tr><td>1</td><td><code>A1JAVRIQ</code></td><td><code>A1JAVRIP number [knuth arrow A1JAVRIP times] A1JAVRIP number</code></td></tr>
+    <tr><td>2</td><td><code>A1JAVRIR</code></td><td><code>A1JAVRIQ number [knuth arrow A1JAVRIQ times] A1JAVRIQ number</code></td></tr>
+    <tr><td>3</td><td><code>A1JAVRIS</code></td><td><code>A1JAVRIR number [knuth arrow A1JAVRIR times] A1JAVRIR number</code></td></tr>
+  </table>
+
+  <h2>4. Toolbar Buttons Explained</h2>
+  <ul>
+    <li><b>Generate Series:</b> Runs background generation (single-core or multi-core CPU parallel workers; datasets over 250,000 entries use O(1) virtual storage for instant calculation up to 1 billion entries).</li>
+    <li><b>Save Generated Entries to Database:</b> Saves batch metadata and deduplicated mantra text to SQLite. Detects duplicates to prevent accidental double-saves.</li>
+    <li><b>Use Latest Sequence as Start:</b> Automatically copies the last generated (or last saved DB) sequence into <i>Starting Value</i> so your next batch continues seamlessly without gaps.</li>
+    <li><b>View Saved Database:</b> Opens the Database Manager to browse, search, sort, split, backup, import, compact, or inspect saved batches.</li>
+    <li><b>Backup Database / Import Database:</b> Creates consistent SQLite backups anywhere on your PC or merges/restores backups into the active database.</li>
+    <li><b>Notes:</b> Opens the dedicated workspace notepad with live word/character counts, TXT export, and persistent database auto-save.</li>
+    <li><b>⚡ CPU Cores:</b> Lets you pick how many CPU cores/threads to dedicate for parallel generation (1 core up to all detected logical threads).</li>
+    <li><b>▶ Auto:</b> Runs a continuous, non-blocking 3-step loop until you click <b>⏹ Stop Auto</b>:
+      <ol>
+        <li>Use Latest Sequence as Start</li>
+        <li>Generate Series</li>
+        <li>Save Generated Entries to Database</li>
+      </ol>
+    </li>
+    <li><b>ℹ About:</b> Opens App Details, Quick Usage Guide, Developer Info (<b>Chotu TPP</b>), and this Complete Documentation.</li>
+  </ul>
+
+  <h2>5. Managing Large Databases &amp; DB Chunking</h2>
+  <p>
+    Your active database lives at <code>%LOCALAPPDATA%\AlphaNumericPatternSeries\series_database.sqlite3</code>.
+    Instead of writing billions of redundant text rows, the app uses <b>Formulaic Virtual Storage</b> and
+    <b>Mantra Deduplication</b>.
+  </p>
+  <h3>Splitting the Database into Compact Chunks</h3>
+  <ul>
+    <li>Open <b>View Saved Database</b> and click <b>Split DB / Chunks...</b></li>
+    <li>Configure <b>Max Batches per Chunk</b> (default <code>25,000</code>) and <b>Max Chunk File Size</b> (default <code>10 MB</code>).</li>
+    <li>With <b>Auto-Split</b> enabled, older batches automatically roll over into clean, standalone chunk files under <code>chunks\series_chunk_0001.sqlite3</code>, keeping your active database compact (~1–5 MB) and responsive.</li>
+    <li>Use the <b>DB Chunk</b> dropdown in the Database Viewer at any time to switch between the Active Database and any archived Chunk file, inspect batches, export CSV/TXT, or load any batch back into the main spreadsheet.</li>
+  </ul>
+
+  <h2>6. Inspecting Batches &amp; Exporting</h2>
+  <ul>
+    <li><b>Inspect Selected Batch (or Double-Click):</b> Opens batches of any size (up to 1,000,000,000 entries) instantly using 10,000-row virtual pages and a <b>Go to Entry #</b> jump box.</li>
+    <li><b>Copy Displayed Rows / Ctrl+C:</b> Copies selected rows (or all visible latest 50 rows) in tab-separated format ready for Excel.</li>
+    <li><b>Export TXT / CSV:</b> Exports series cleanly using UTF-8 encoding. Exporting huge batches streams row-by-row with a progress bar and Cancel button.</li>
+  </ul>
+
+  <div class="warn">
+    <b>Disk Space Notice:</b> Exporting a 1,000,000,000-entry batch to a physical TXT/CSV file requires tens of gigabytes of free disk space. The database itself stays tiny because entries are computed mathematically on demand.
+  </div>
+
+  <h2>7. Keyboard Shortcuts &amp; Tips</h2>
+  <ul>
+    <li><code>Enter</code> (inside inputs): Trigger <b>Generate Series</b> immediately.</li>
+    <li><code>Ctrl+C</code> (in table): Copy selected rows to clipboard.</li>
+    <li><b>Theme Selector (Top Right):</b> Switch anytime between <i>Light</i>, <i>Dark</i>, and <i>Windows System</i>.</li>
+    <li><b>Save Completion Sound (🔊 Sound: On/Off):</b> Plays a pleasant completion chime when saving to the database finishes (throttled cleanly during Auto Mode). Click to mute or unmute anytime.</li>
+  </ul>
+
+  <div class="tip">
+    <b>Upgrading Safely:</b> When running future setup installers, choose <i>Retain existing database (Recommended)</i> so all saved batches, chunks, settings, and notes remain untouched.
+  </div>
+</div>
+</body>
+</html>

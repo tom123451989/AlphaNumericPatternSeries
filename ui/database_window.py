@@ -1,0 +1,698 @@
+"""
+Database Management Window for AlphaNumeric Pattern Series Generator.
+
+Provides full, non-blocking management of saved generation batches:
+- Server-side paginated loading (200 batches per page) for instant launch even with 200,000+ batches
+- Search and filter batches by starting code, sequence, mantra text, or batch ID
+- Sort by creation date or total entries
+- Double-click or button to inspect complete entries in O(1) virtual spreadsheet table
+- Streaming export of selected batch to TXT/CSV with progress and cancellation
+- Delete batch with cascade confirmation
+"""
+
+import os
+from datetime import datetime
+from typing import Any, Dict, Optional
+from PySide6.QtCore import Qt, QModelIndex, QTimer, Signal
+from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QProgressDialog,
+    QPushButton,
+    QSpinBox,
+    QTableView,
+    QVBoxLayout,
+)
+
+from database.database_manager import DatabaseManager
+from ui.table_models import BatchSummaryTableModel
+from ui.batch_detail_window import BatchDetailWindow
+from ui.db_chunks_dialog import DbChunksDialog, _fmt_size
+from ui.import_dialog import ImportDatabaseDialog
+from ui.workers import BatchExportWorker
+
+
+class DatabaseWindow(QDialog):
+    """
+    Dedicated database management window with server-side pagination and chunk switching.
+    """
+
+    batch_loaded = Signal(int)
+    PAGE_SIZE = 200
+    MAX_DROPDOWN_CODES = 200
+
+    def __init__(self, db_manager: DatabaseManager, parent=None):
+        super().__init__(parent)
+        self.root_db_manager = db_manager
+        self.db_manager = db_manager
+        self._current_shard_id: Optional[int] = None
+        self.current_page: int = 0
+        self.total_batches: int = 0
+        self.total_pages: int = 1
+        self.export_worker: Optional[BatchExportWorker] = None
+        self.export_progress: Optional[QProgressDialog] = None
+
+        self._filter_timer = QTimer(self)
+        self._filter_timer.setSingleShot(True)
+        self._filter_timer.setInterval(250)
+        self._filter_timer.timeout.connect(self._on_filter_changed)
+
+        self.setWindowTitle("Saved Database Batches — AlphaNumeric Pattern Series Generator")
+        self.resize(1080, 680)
+        self.setMinimumSize(860, 500)
+
+        self.table_model = BatchSummaryTableModel(self)
+        self._init_ui()
+        self.refresh_batches()
+
+    def _init_ui(self):
+        main_layout = QVBoxLayout(self)
+        main_layout.setContentsMargins(18, 18, 18, 18)
+        main_layout.setSpacing(12)
+
+        # Header Title Card
+        header_card = QFrame()
+        header_card.setObjectName("CardFrame")
+        header_layout = QHBoxLayout(header_card)
+        header_layout.setContentsMargins(16, 12, 16, 12)
+
+        title_col = QVBoxLayout()
+        title_lbl = QLabel("Saved Generation Batches")
+        title_lbl.setObjectName("HeaderTitle")
+        self.sub_lbl = QLabel(f"Database Location: {self.db_manager.db_path}")
+        self.sub_lbl.setObjectName("HeaderSubtitle")
+        title_col.addWidget(title_lbl)
+        title_col.addWidget(self.sub_lbl)
+        header_layout.addLayout(title_col)
+
+        header_layout.addStretch()
+
+        self.split_btn = QPushButton("Split DB / Chunks...")
+        self.split_btn.setToolTip("Split large database into smaller chunk files and configure Auto-Split")
+        self.split_btn.clicked.connect(self._open_chunks_dialog)
+        header_layout.addWidget(self.split_btn)
+
+        self.compact_btn = QPushButton("Compact Database (VACUUM)")
+        self.compact_btn.setToolTip("Reclaim disk space and optimize database using SQLite VACUUM")
+        self.compact_btn.clicked.connect(self._compact_database)
+        header_layout.addWidget(self.compact_btn)
+
+        self.backup_btn = QPushButton("Backup Database...")
+        self.backup_btn.setToolTip("Save a complete database backup to a user-specified location")
+        self.backup_btn.clicked.connect(self._backup_database)
+        header_layout.addWidget(self.backup_btn)
+
+        self.import_btn = QPushButton("Import Database...")
+        self.import_btn.setToolTip("Import or restore database batches from a user-specified file")
+        self.import_btn.clicked.connect(self._import_database)
+        header_layout.addWidget(self.import_btn)
+
+        self.batch_count_badge = QLabel("0 batches")
+        self.batch_count_badge.setObjectName("BadgeLabel")
+        header_layout.addWidget(self.batch_count_badge)
+
+        main_layout.addWidget(header_card)
+
+        # Filter & Search Toolbar Card
+        filter_card = QFrame()
+        filter_card.setObjectName("CardFrame")
+        filter_layout = QHBoxLayout(filter_card)
+        filter_layout.setContentsMargins(14, 10, 14, 10)
+        filter_layout.setSpacing(10)
+
+        # DB Chunk / Shard selector
+        shard_lbl = QLabel("DB Chunk:")
+        shard_lbl.setObjectName("SectionHeader")
+        filter_layout.addWidget(shard_lbl)
+
+        self.shard_combo = QComboBox()
+        self.shard_combo.setMinimumWidth(180)
+        self.shard_combo.currentIndexChanged.connect(self._on_shard_changed)
+        filter_layout.addWidget(self.shard_combo, stretch=1)
+
+        # Search box
+        search_lbl = QLabel("Search:")
+        search_lbl.setObjectName("SectionHeader")
+        filter_layout.addWidget(search_lbl)
+
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("Search by code, batch ID, mantra, or sequence...")
+        self.search_input.textChanged.connect(self._schedule_filter_changed)
+        self.search_input.returnPressed.connect(self._on_filter_changed)
+        filter_layout.addWidget(self.search_input, stretch=2)
+
+        # Filter starting code (editable + capped to avoid freezing UI on 200k+ unique codes)
+        code_filter_lbl = QLabel("Starting Code:")
+        code_filter_lbl.setObjectName("SectionHeader")
+        filter_layout.addWidget(code_filter_lbl)
+
+        self.code_combo = QComboBox()
+        self.code_combo.setEditable(True)
+        self.code_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        if self.code_combo.lineEdit():
+            self.code_combo.lineEdit().setPlaceholderText("All (or type exact code)")
+            self.code_combo.lineEdit().returnPressed.connect(self._on_filter_changed)
+        self.code_combo.addItem("All")
+        self.code_combo.currentTextChanged.connect(self._schedule_filter_changed)
+        filter_layout.addWidget(self.code_combo, stretch=1)
+
+        # Sort order
+        sort_lbl = QLabel("Sort:")
+        sort_lbl.setObjectName("SectionHeader")
+        filter_layout.addWidget(sort_lbl)
+
+        self.sort_combo = QComboBox()
+        self.sort_combo.addItem("Date (Newest First)", "date_desc")
+        self.sort_combo.addItem("Date (Oldest First)", "date_asc")
+        self.sort_combo.addItem("Entries (Highest First)", "entries_desc")
+        self.sort_combo.addItem("Entries (Lowest First)", "entries_asc")
+        self.sort_combo.addItem("Starting Code (A-Z)", "code_asc")
+        self.sort_combo.currentIndexChanged.connect(self._on_sort_or_reset_page)
+        filter_layout.addWidget(self.sort_combo, stretch=1)
+
+        # Refresh button
+        refresh_btn = QPushButton("Refresh")
+        refresh_btn.clicked.connect(self.refresh_batches)
+        filter_layout.addWidget(refresh_btn)
+
+        main_layout.addWidget(filter_card)
+
+        # Batches Table View
+        self.table_view = QTableView()
+        self.table_view.setModel(self.table_model)
+        self.table_view.setShowGrid(True)
+        self.table_view.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
+        self.table_view.setSelectionMode(QTableView.SelectionMode.SingleSelection)
+        self.table_view.verticalHeader().setVisible(False)
+        self.table_view.verticalHeader().setDefaultSectionSize(34)
+        self.table_view.doubleClicked.connect(self._on_table_double_clicked)
+
+        header = self.table_view.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
+        self.table_view.setColumnWidth(0, 95)
+        self.table_view.setColumnWidth(1, 145)
+        self.table_view.setColumnWidth(2, 135)
+        self.table_view.setColumnWidth(3, 180)
+        self.table_view.setColumnWidth(4, 115)
+
+        main_layout.addWidget(self.table_view, stretch=1)
+
+        # Pagination Toolbar
+        page_layout = QHBoxLayout()
+        page_layout.setSpacing(8)
+
+        self.first_page_btn = QPushButton("« First")
+        self.first_page_btn.clicked.connect(self._first_page)
+        page_layout.addWidget(self.first_page_btn)
+
+        self.prev_page_btn = QPushButton("‹ Prev")
+        self.prev_page_btn.clicked.connect(self._prev_page)
+        page_layout.addWidget(self.prev_page_btn)
+
+        self.page_info_lbl = QLabel("Page 1 of 1")
+        self.page_info_lbl.setObjectName("HeaderSubtitle")
+        page_layout.addWidget(self.page_info_lbl)
+
+        self.next_page_btn = QPushButton("Next ›")
+        self.next_page_btn.clicked.connect(self._next_page)
+        page_layout.addWidget(self.next_page_btn)
+
+        self.last_page_btn = QPushButton("Last »")
+        self.last_page_btn.clicked.connect(self._last_page)
+        page_layout.addWidget(self.last_page_btn)
+
+        page_layout.addSpacing(12)
+        goto_lbl = QLabel("Go to Page:")
+        goto_lbl.setObjectName("HeaderSubtitle")
+        page_layout.addWidget(goto_lbl)
+
+        self.page_spin = QSpinBox()
+        self.page_spin.setRange(1, 1)
+        self.page_spin.setFixedWidth(95)
+        page_layout.addWidget(self.page_spin)
+
+        goto_btn = QPushButton("Go")
+        goto_btn.clicked.connect(self._goto_page)
+        page_layout.addWidget(goto_btn)
+
+        page_layout.addStretch()
+        main_layout.addLayout(page_layout)
+
+        # Action Buttons Toolbar
+        action_layout = QHBoxLayout()
+        action_layout.setSpacing(10)
+
+        self.open_btn = QPushButton("Inspect Selected Batch")
+        self.open_btn.setObjectName("PrimaryButton")
+        self.open_btn.clicked.connect(self._inspect_selected)
+        action_layout.addWidget(self.open_btn)
+
+        self.load_main_btn = QPushButton("Load into Main Table")
+        self.load_main_btn.setToolTip("Load this saved batch into the main window spreadsheet table")
+        self.load_main_btn.clicked.connect(self._load_selected_into_main)
+        action_layout.addWidget(self.load_main_btn)
+
+        self.export_batch_btn = QPushButton("Export Batch CSV")
+        self.export_batch_btn.clicked.connect(self._export_selected_csv)
+        action_layout.addWidget(self.export_batch_btn)
+
+        self.export_batch_txt_btn = QPushButton("Export Batch TXT")
+        self.export_batch_txt_btn.clicked.connect(self._export_selected_txt)
+        action_layout.addWidget(self.export_batch_txt_btn)
+
+        self.delete_btn = QPushButton("Delete Batch")
+        self.delete_btn.setObjectName("DangerButton")
+        self.delete_btn.clicked.connect(self._delete_selected)
+        action_layout.addWidget(self.delete_btn)
+
+        action_layout.addStretch()
+
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(self.accept)
+        action_layout.addWidget(close_btn)
+
+        main_layout.addLayout(action_layout)
+
+    def _refresh_shard_combo(self):
+        """
+        Populate the DB Chunk selector with the Active DB and all archived chunk files.
+        """
+        prev_shard_id = self._current_shard_id
+        self.shard_combo.blockSignals(True)
+        self.shard_combo.clear()
+
+        active_bytes = (
+            os.path.getsize(self.root_db_manager.db_path)
+            if os.path.isfile(self.root_db_manager.db_path)
+            else 0
+        )
+        self.shard_combo.addItem(
+            f"Active Database ({_fmt_size(active_bytes)})",
+            userData=None,
+        )
+
+        shards = self.root_db_manager.get_shards()
+        select_idx = 0
+        for s in shards:
+            if not s.get("exists"):
+                continue
+            label = (
+                f"Chunk #{s['id']}: #{s['min_batch_id']:,}–#{s['max_batch_id']:,} "
+                f"({s['batch_count']:,} batches · {_fmt_size(s['file_size_bytes'])})"
+            )
+            self.shard_combo.addItem(label, userData=s)
+            if prev_shard_id == s["id"]:
+                select_idx = self.shard_combo.count() - 1
+
+        self.shard_combo.setCurrentIndex(select_idx)
+        self._apply_selected_shard(select_idx)
+        self.shard_combo.blockSignals(False)
+
+    def _apply_selected_shard(self, index: int):
+        shard_data = self.shard_combo.itemData(index)
+        if shard_data is None:
+            self.db_manager = self.root_db_manager
+            self._current_shard_id = None
+        else:
+            self.db_manager = DatabaseManager(db_path=shard_data["resolved_path"], is_shard=True)
+            self._current_shard_id = shard_data["id"]
+
+    def _on_shard_changed(self, index: int):
+        self._apply_selected_shard(index)
+        self.refresh_batches(reload_shards=False)
+
+    def _open_chunks_dialog(self):
+        dlg = DbChunksDialog(self.root_db_manager, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted or dlg.split_performed:
+            self._current_shard_id = None
+            self.refresh_batches(reload_shards=True)
+
+    def refresh_batches(self, reload_shards: bool = True):
+        """
+        Reload paginated batches, update database file size, and populate bounded starting code choices.
+        """
+        if reload_shards:
+            self._refresh_shard_combo()
+
+        if os.path.isfile(self.db_manager.db_path):
+            size_bytes = os.path.getsize(self.db_manager.db_path)
+            size_str = _fmt_size(size_bytes)
+        else:
+            size_str = "0 KB"
+        self.sub_lbl.setText(f"Database Location: {self.db_manager.db_path} ({size_str})")
+
+        current_code = self.code_combo.currentText().strip() or "All"
+
+        # Fetch capped distinct starting codes so QComboBox stays instant even on 200k+ batches
+        distinct_codes = self.db_manager.get_distinct_starting_codes(limit=self.MAX_DROPDOWN_CODES)
+        self.code_combo.blockSignals(True)
+        self.code_combo.clear()
+        self.code_combo.addItem("All")
+        if distinct_codes:
+            self.code_combo.addItems(distinct_codes)
+
+        idx = self.code_combo.findText(current_code)
+        if idx >= 0:
+            self.code_combo.setCurrentIndex(idx)
+        elif current_code and current_code != "All":
+            self.code_combo.setEditText(current_code)
+        else:
+            self.code_combo.setCurrentIndex(0)
+        self.code_combo.blockSignals(False)
+
+        self.current_page = 0
+        self._load_current_page()
+
+    def _schedule_filter_changed(self):
+        self._filter_timer.start()
+
+    def _on_sort_or_reset_page(self):
+        self.current_page = 0
+        self._load_current_page()
+
+    def _on_filter_changed(self):
+        self._filter_timer.stop()
+        self.current_page = 0
+        self._load_current_page()
+
+    def _load_current_page(self):
+        search_term = self.search_input.text().strip()
+        code_filter = self.code_combo.currentText().strip()
+        if not code_filter or code_filter.lower() == "all":
+            code_filter_param = None
+        else:
+            code_filter_param = code_filter
+
+        sort_by = self.sort_combo.currentData() or "date_desc"
+
+        self.total_batches = self.db_manager.get_batches_count(
+            search_term=search_term if search_term else None,
+            starting_code_filter=code_filter_param,
+        )
+        self.total_pages = max(1, (self.total_batches + self.PAGE_SIZE - 1) // self.PAGE_SIZE)
+        if self.current_page >= self.total_pages:
+            self.current_page = self.total_pages - 1
+
+        offset = self.current_page * self.PAGE_SIZE
+        batches = self.db_manager.get_batches(
+            search_term=search_term if search_term else None,
+            starting_code_filter=code_filter_param,
+            sort_by=sort_by,
+            limit=self.PAGE_SIZE,
+            offset=offset,
+        )
+        self.table_model.set_batches(batches)
+        self.batch_count_badge.setText(f"{self.total_batches:,} batch(es)")
+        self._update_pagination_ui(len(batches), offset)
+
+    def _update_pagination_ui(self, visible_count: int, offset: int):
+        start_num = offset + 1 if visible_count > 0 else 0
+        end_num = offset + visible_count
+        self.page_info_lbl.setText(
+            f"Page {self.current_page + 1:,} of {self.total_pages:,} "
+            f"(Showing {start_num:,}–{end_num:,} of {self.total_batches:,})"
+        )
+        self.first_page_btn.setEnabled(self.current_page > 0)
+        self.prev_page_btn.setEnabled(self.current_page > 0)
+        self.next_page_btn.setEnabled(self.current_page + 1 < self.total_pages)
+        self.last_page_btn.setEnabled(self.current_page + 1 < self.total_pages)
+        self.page_spin.blockSignals(True)
+        self.page_spin.setRange(1, self.total_pages)
+        self.page_spin.setValue(self.current_page + 1)
+        self.page_spin.blockSignals(False)
+
+    def _first_page(self):
+        self.current_page = 0
+        self._load_current_page()
+
+    def _prev_page(self):
+        if self.current_page > 0:
+            self.current_page -= 1
+            self._load_current_page()
+
+    def _next_page(self):
+        if self.current_page + 1 < self.total_pages:
+            self.current_page += 1
+            self._load_current_page()
+
+    def _last_page(self):
+        self.current_page = max(0, self.total_pages - 1)
+        self._load_current_page()
+
+    def _goto_page(self):
+        self.current_page = max(0, min(self.page_spin.value() - 1, self.total_pages - 1))
+        self._load_current_page()
+
+    def _get_selected_batch(self) -> Optional[Dict[str, Any]]:
+        selection = self.table_view.selectionModel().selectedRows()
+        if not selection:
+            return None
+        row = selection[0].row()
+        return self.table_model.get_batch_at(row)
+
+    def _on_table_double_clicked(self, index: QModelIndex):
+        batch = self.table_model.get_batch_at(index.row())
+        if batch:
+            self._open_batch_detail(batch)
+
+    def _inspect_selected(self):
+        batch = self._get_selected_batch()
+        if not batch:
+            QMessageBox.information(
+                self, "Select a Batch", "Please select a batch from the table to inspect."
+            )
+            return
+        self._open_batch_detail(batch)
+
+    def _load_selected_into_main(self):
+        batch = self._get_selected_batch()
+        if not batch:
+            QMessageBox.information(
+                self, "Select a Batch", "Please select a batch to load into the main table."
+            )
+            return
+        self.batch_loaded.emit(batch["id"])
+        self.accept()
+
+    def _open_batch_detail(self, batch: Dict[str, Any]):
+        detail_win = BatchDetailWindow(batch, self.db_manager, parent=self)
+        detail_win.exec()
+
+    def _delete_selected(self):
+        batch = self._get_selected_batch()
+        if not batch:
+            QMessageBox.information(
+                self, "Select a Batch", "Please select a batch from the table to delete."
+            )
+            return
+
+        batch_id = batch["id"]
+        confirm = QMessageBox.question(
+            self,
+            "Confirm Batch Deletion",
+            f"Are you sure you want to permanently delete Batch #{batch_id}?\n\n"
+            f"Starting Value: {batch['starting_code']}\n"
+            f"Total Entries: {batch['requested_entries']:,}\n\n"
+            "This will delete the batch record and all associated generated entries.\n"
+            "This action cannot be undone.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+
+        if confirm == QMessageBox.StandardButton.Yes:
+            success = self.db_manager.delete_batch(batch_id)
+            if success:
+                if self._current_shard_id is not None:
+                    self.root_db_manager.sync_shard_metadata(self._current_shard_id)
+                QMessageBox.information(
+                    self, "Deleted", f"Batch #{batch_id} and all its entries were deleted."
+                )
+                self._load_current_page()
+            else:
+                QMessageBox.critical(
+                    self, "Delete Failed", f"Could not delete Batch #{batch_id}."
+                )
+
+    def _start_streaming_export(self, batch: Dict[str, Any], fmt: str):
+        total = int(batch.get("requested_entries", 0))
+        if total > 500_000:
+            est_gb = max(0.05, (total * 80) / (1024 ** 3))
+            confirm = QMessageBox.warning(
+                self,
+                "Large Batch Export Warning",
+                f"Batch #{batch['id']} contains {total:,} entries.\n"
+                f"Exporting the entire batch will generate ~{est_gb:.1f} GB on disk and may take considerable time.\n\n"
+                "Do you want to proceed with exporting?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if confirm != QMessageBox.StandardButton.Yes:
+                return
+
+        ext = "csv" if fmt == "csv" else "txt"
+        filter_str = "CSV Files (*.csv);;All Files (*.*)" if fmt == "csv" else "Text Files (*.txt);;All Files (*.*)"
+        default_name = f"batch_{batch['id']}_{batch['starting_code']}.{ext}"
+        file_path, _ = QFileDialog.getSaveFileName(
+            self, f"Export Batch as {ext.upper()}", default_name, filter_str
+        )
+        if not file_path:
+            return
+
+        self.export_progress = QProgressDialog(
+            f"Exporting {total:,} entries...", "Cancel", 0, max(1, total), self
+        )
+        self.export_progress.setWindowModality(Qt.WindowModality.WindowModal)
+        self.export_progress.setMinimumDuration(0)
+        self.export_progress.setValue(0)
+
+        self.export_worker = BatchExportWorker(
+            self.db_manager, batch, file_path, fmt=fmt, parent=self
+        )
+        self.export_progress.canceled.connect(self.export_worker.cancel)
+        self.export_worker.progress.connect(self._on_export_progress)
+        self.export_worker.finished.connect(self._on_export_finished)
+        self.export_worker.error.connect(self._on_export_error)
+        self.export_worker.start()
+
+    def _on_export_progress(self, written: int, total: int):
+        if self.export_progress:
+            self.export_progress.setValue(min(written, total))
+            self.export_progress.setLabelText(f"Exported {written:,} of {total:,} entries...")
+
+    def _on_export_finished(self, written: int, file_path: str):
+        cancelled = self.export_worker and self.export_worker._is_cancelled
+        if self.export_progress:
+            self.export_progress.close()
+            self.export_progress = None
+        if cancelled:
+            QMessageBox.information(
+                self, "Export Cancelled", f"Export stopped after writing {written:,} entries to:\n{file_path}"
+            )
+        else:
+            QMessageBox.information(
+                self, "Export Complete", f"Saved {written:,} entries to:\n{file_path}"
+            )
+
+    def _on_export_error(self, err_msg: str):
+        if self.export_progress:
+            self.export_progress.close()
+            self.export_progress = None
+        QMessageBox.critical(self, "Export Failed", f"Could not export batch:\n{err_msg}")
+
+    def _export_selected_csv(self):
+        batch = self._get_selected_batch()
+        if not batch:
+            QMessageBox.information(
+                self, "Select a Batch", "Please select a batch to export."
+            )
+            return
+        self._start_streaming_export(batch, "csv")
+
+    def _export_selected_txt(self):
+        batch = self._get_selected_batch()
+        if not batch:
+            QMessageBox.information(
+                self, "Select a Batch", "Please select a batch to export."
+            )
+            return
+        self._start_streaming_export(batch, "txt")
+
+    def _backup_database(self):
+        """
+        Back up the entire database to a user-specified destination.
+        """
+        default_name = f"series_database_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.sqlite3"
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save Database Backup to User Specified Location",
+            default_name,
+            "SQLite Database (*.sqlite3 *.db);;All Files (*.*)",
+        )
+        if not file_path:
+            return
+
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            self.db_manager.backup_database(file_path)
+            size_bytes = os.path.getsize(file_path)
+            size_kb = size_bytes / 1024
+            size_str = f"{size_kb / 1024:.2f} MB" if size_kb >= 1024 else f"{size_kb:.1f} KB"
+            QApplication.restoreOverrideCursor()
+            QMessageBox.information(
+                self,
+                "Database Backup Successful",
+                f"Full database backup successfully saved to:\n\n{file_path}\n\nFile Size: {size_str}",
+            )
+        except Exception as exc:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(
+                self, "Backup Failed", f"Could not create database backup:\n{exc}"
+            )
+
+    def _import_database(self):
+        """
+        Import or restore database batches from a user-specified file.
+        """
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Database File to Import",
+            "",
+            "SQLite Database (*.sqlite3 *.db *.bak);;All Files (*.*)",
+        )
+        if not file_path:
+            return
+
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            is_valid, err_msg, info = self.db_manager.validate_database_file(file_path)
+        finally:
+            QApplication.restoreOverrideCursor()
+
+        if not is_valid:
+            QMessageBox.critical(
+                self, "Invalid Database File", f"The selected file cannot be imported:\n\n{err_msg}"
+            )
+            return
+
+        dialog = ImportDatabaseDialog(self.root_db_manager, file_path, info, parent=self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self._current_shard_id = None
+            self.refresh_batches(reload_shards=True)
+
+    def _compact_database(self):
+        """
+        Compact database and reclaim disk space using SQLite VACUUM.
+        """
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            ok, msg, before, after = self.db_manager.shrink_and_vacuum_database()
+        finally:
+            QApplication.restoreOverrideCursor()
+
+        if ok:
+            if self._current_shard_id is not None:
+                self.root_db_manager.sync_shard_metadata(self._current_shard_id)
+            QMessageBox.information(self, "Database Compacted", msg)
+            self.refresh_batches()
+        else:
+            QMessageBox.critical(self, "Compaction Failed", msg)
+
+    def closeEvent(self, event):
+        if self.export_worker and self.export_worker.isRunning():
+            self.export_worker.cancel()
+            self.export_worker.wait(2000)
+        super().closeEvent(event)

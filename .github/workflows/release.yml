@@ -1,0 +1,264 @@
+name: Build & Release Installers (Windows, Ubuntu, macOS)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows Installer
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller pytest
+
+      - name: Run automated tests
+        run: pytest -v
+
+      - name: Build standalone Windows EXE with PyInstaller
+        run: |
+          pyinstaller --noconfirm --name "AlphaNumericPatternSeries" --windowed --onefile ^
+            --icon "assets/app_icon.ico" ^
+            --add-data "assets/app_icon.ico;assets" ^
+            --add-data "assets/app_icon.png;assets" ^
+            --add-data "assets/documentation.html;assets" ^
+            --add-data "assets/save_complete.wav;assets" ^
+            main.py
+        shell: cmd
+
+      - name: Package Portable Windows ZIP
+        run: |
+          python -c "import zipfile; zf=zipfile.ZipFile('dist/AlphaNumericPatternSeries_Portable_Win64.zip','w',zipfile.ZIP_DEFLATED,compresslevel=6); zf.write('dist/AlphaNumericPatternSeries.exe','AlphaNumericPatternSeries.exe'); zf.write('README.md','README.md'); zf.close()"
+
+      - name: Install Inno Setup if missing & compile Windows Setup EXE
+        shell: powershell
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $candidates = @(
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "C:\Program Files\Inno Setup 7\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe"
+            )
+            $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc installer.iss
+
+      - name: Upload Windows Release Assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installers
+          path: |
+            dist/AlphaNumericPatternSeries_Setup.exe
+            dist/AlphaNumericPatternSeries_Portable_Win64.zip
+            dist/AlphaNumericPatternSeries.exe
+
+  build-ubuntu:
+    name: Build Ubuntu Installer (.deb & .tar.gz)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system Qt & packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl1 libgl1 libxkbcommon-x11-0 libxcb-cursor0 libdbus-1-3 libfontconfig1 xvfb dpkg-dev
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller pytest
+
+      - name: Run automated tests (Xvfb)
+        run: xvfb-run -a pytest -v
+
+      - name: Build Ubuntu bundle with PyInstaller
+        run: |
+          pyinstaller --noconfirm --name "AlphaNumericPatternSeries" --windowed --onedir \
+            --icon "assets/app_icon.png" \
+            --add-data "assets/app_icon.ico:assets" \
+            --add-data "assets/app_icon.png:assets" \
+            --add-data "assets/documentation.html:assets" \
+            --add-data "assets/save_complete.wav:assets" \
+            main.py
+
+      - name: Package Ubuntu .deb installer & portable .tar.gz
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [ -z "$VERSION" ] || [ "$VERSION" = "main" ]; then VERSION="1.0.0"; fi
+          PKG_NAME="alphanumeric-pattern-series"
+          DEB_DIR="deb_pkg"
+
+          mkdir -p "$DEB_DIR/DEBIAN"
+          mkdir -p "$DEB_DIR/opt/$PKG_NAME"
+          mkdir -p "$DEB_DIR/usr/local/bin"
+          mkdir -p "$DEB_DIR/usr/share/applications"
+          mkdir -p "$DEB_DIR/usr/share/icons/hicolor/256x256/apps"
+
+          cp -r dist/AlphaNumericPatternSeries/* "$DEB_DIR/opt/$PKG_NAME/"
+          chmod +x "$DEB_DIR/opt/$PKG_NAME/AlphaNumericPatternSeries"
+
+          cat > "$DEB_DIR/usr/local/bin/$PKG_NAME" << 'EOF'
+          #!/bin/bash
+          exec /opt/alphanumeric-pattern-series/AlphaNumericPatternSeries "$@"
+          EOF
+          chmod 0755 "$DEB_DIR/usr/local/bin/$PKG_NAME"
+
+          cp assets/app_icon.png "$DEB_DIR/usr/share/icons/hicolor/256x256/apps/$PKG_NAME.png"
+
+          cat > "$DEB_DIR/usr/share/applications/$PKG_NAME.desktop" << 'EOF'
+          [Desktop Entry]
+          Version=1.0
+          Type=Application
+          Name=AlphaNumeric Pattern Series Generator
+          Comment=Generate, format, manage and store alphanumeric mathematical sequences
+          Exec=/usr/local/bin/alphanumeric-pattern-series
+          Icon=alphanumeric-pattern-series
+          Terminal=false
+          Categories=Utility;Office;Math;
+          EOF
+
+          cat > "$DEB_DIR/DEBIAN/control" << EOF
+          Package: $PKG_NAME
+          Version: $VERSION
+          Section: utils
+          Priority: optional
+          Architecture: amd64
+          Maintainer: Chotu TPP
+          Depends: libc6, libgl1, libegl1, libxkbcommon-x11-0, libxcb-cursor0, libdbus-1-3, libfontconfig1
+          Description: AlphaNumeric Pattern Series Generator by Chotu TPP
+           High-performance desktop generator for alphanumeric sequences, Knuth-arrow
+           expressions, multi-core generation, and chunked SQLite storage.
+          EOF
+
+          dpkg-deb --build "$DEB_DIR" "dist/AlphaNumericPatternSeries_${VERSION}_Ubuntu_amd64.deb"
+
+          cp README.md dist/AlphaNumericPatternSeries/
+          tar -czf "dist/AlphaNumericPatternSeries_Portable_Ubuntu_x64.tar.gz" -C dist AlphaNumericPatternSeries
+
+      - name: Upload Ubuntu Release Assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: ubuntu-installers
+          path: |
+            dist/AlphaNumericPatternSeries_*_Ubuntu_amd64.deb
+            dist/AlphaNumericPatternSeries_Portable_Ubuntu_x64.tar.gz
+
+  build-macos:
+    name: Build macOS Installer (.dmg & .zip)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller pytest
+
+      - name: Run automated tests
+        run: pytest -v
+
+      - name: Generate macOS .icns icon from PNG
+        run: |
+          mkdir -p assets/app_icon.iconset
+          sips -z 16 16     assets/app_icon.png --out assets/app_icon.iconset/icon_16x16.png
+          sips -z 32 32     assets/app_icon.png --out assets/app_icon.iconset/icon_16x16@2x.png
+          sips -z 32 32     assets/app_icon.png --out assets/app_icon.iconset/icon_32x32.png
+          sips -z 64 64     assets/app_icon.png --out assets/app_icon.iconset/icon_32x32@2x.png
+          sips -z 128 128   assets/app_icon.png --out assets/app_icon.iconset/icon_128x128.png
+          sips -z 256 256   assets/app_icon.png --out assets/app_icon.iconset/icon_128x128@2x.png
+          sips -z 256 256   assets/app_icon.png --out assets/app_icon.iconset/icon_256x256.png
+          sips -z 512 512   assets/app_icon.png --out assets/app_icon.iconset/icon_256x256@2x.png
+          iconutil -c icns assets/app_icon.iconset -o assets/app_icon.icns
+
+      - name: Build macOS .app bundle with PyInstaller
+        run: |
+          pyinstaller --noconfirm --name "AlphaNumericPatternSeries" --windowed --onedir \
+            --icon "assets/app_icon.icns" \
+            --osx-bundle-identifier "com.chotutpp.alphanumericpatternseries" \
+            --add-data "assets/app_icon.ico:assets" \
+            --add-data "assets/app_icon.png:assets" \
+            --add-data "assets/documentation.html:assets" \
+            --add-data "assets/save_complete.wav:assets" \
+            main.py
+
+      - name: Package macOS .dmg installer & portable .zip
+        run: |
+          mkdir -p dmg_staging
+          cp -R "dist/AlphaNumericPatternSeries.app" dmg_staging/
+          ln -s /Applications dmg_staging/Applications
+          cp README.md dmg_staging/
+          hdiutil create -volname "AlphaNumeric Pattern Series" \
+            -srcfolder dmg_staging \
+            -ov -format UDZO \
+            "dist/AlphaNumericPatternSeries_macOS_Installer.dmg"
+
+          ditto -c -k --sequesterRsrc --keepParent \
+            "dist/AlphaNumericPatternSeries.app" \
+            "dist/AlphaNumericPatternSeries_Portable_macOS.zip"
+
+      - name: Upload macOS Release Assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-installers
+          path: |
+            dist/AlphaNumericPatternSeries_macOS_Installer.dmg
+            dist/AlphaNumericPatternSeries_Portable_macOS.zip
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-ubuntu, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform installers
+        uses: actions/download-artifact@v4
+        with:
+          path: release_assets
+          merge-multiple: true
+
+      - name: Create GitHub Release with Installers
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "AlphaNumeric Pattern Series Generator ${{ github.ref_name }}"
+          generate_release_notes: true
+          body: |
+            ## AlphaNumeric Pattern Series Generator (${{ github.ref_name }})
+            **Developer:** Chotu TPP
+
+            ### Available Installers
+            - **Windows:** `AlphaNumericPatternSeries_Setup.exe` (Native Setup Installer) or `AlphaNumericPatternSeries_Portable_Win64.zip`
+            - **Ubuntu / Debian Linux:** `AlphaNumericPatternSeries_*_Ubuntu_amd64.deb` (`sudo apt install ./AlphaNumericPatternSeries_*_Ubuntu_amd64.deb`) or `AlphaNumericPatternSeries_Portable_Ubuntu_x64.tar.gz`
+            - **macOS:** `AlphaNumericPatternSeries_macOS_Installer.dmg` (Drag to Applications) or `AlphaNumericPatternSeries_Portable_macOS.zip`
+          files: release_assets/*
