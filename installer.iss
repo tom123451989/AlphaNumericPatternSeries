@@ -65,6 +65,7 @@ Source: "main.py"; DestDir: "{app}\source"; Components: source; Flags: ignorever
 Source: "alphanumeric_pattern_series_generator.py"; DestDir: "{app}\source"; Components: source; Flags: ignoreversion
 Source: "requirements.txt"; DestDir: "{app}\source"; Components: source; Flags: ignoreversion
 Source: "README.md"; DestDir: "{app}\source"; Components: source; Flags: ignoreversion
+Source: "DESIGN.md"; DestDir: "{app}\source"; Components: source; Flags: ignoreversion
 Source: "installer.iss"; DestDir: "{app}\source"; Components: source; Flags: ignoreversion
 Source: ".gitignore"; DestDir: "{app}\source"; Components: source; Flags: ignoreversion
 Source: "core\*.py"; DestDir: "{app}\source\core"; Components: source; Flags: ignoreversion

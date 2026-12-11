@@ -312,3 +312,112 @@ class DatabaseSplitWorker(QThread):
             self.finished.emit(result)
         except Exception as exc:
             self.error.emit(str(exc))
+
+
+class SeriesExportWorker(QThread):
+    """
+    Background worker for streaming current spreadsheet series to UTF-8 TXT or CSV
+    without blocking the GUI thread on large/virtual sequences.
+    """
+
+    progress = Signal(int, int)  # (written, total)
+    finished = Signal(int, str, str)  # (written, file_path, fmt)
+    error = Signal(str)
+
+    def __init__(
+        self,
+        entries_iter: Iterable[Tuple[int, str, str]],
+        total: int,
+        start_val: str,
+        mantra: str,
+        file_path: str,
+        fmt: str = "txt",
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.entries_iter = entries_iter
+        self.total = max(0, int(total))
+        self.start_val = start_val
+        self.mantra = mantra
+        self.file_path = file_path
+        self.fmt = fmt
+        self._is_cancelled = False
+
+    def cancel(self):
+        self._is_cancelled = True
+
+    def run(self):
+        import csv
+
+        try:
+            written = 0
+            step = max(2_000, min(50_000, (self.total // 100) or 1))
+            if self.fmt == "csv":
+                with open(self.file_path, "w", encoding="utf-8-sig", newline="") as f:
+                    writer = csv.writer(f)
+                    writer.writerow(["Sequence", "Formatted Expression"])
+                    for entry_num, seq, expr in self.entries_iter:
+                        if self._is_cancelled:
+                            break
+                        writer.writerow([seq, expr])
+                        written = entry_num
+                        if entry_num % step == 0 or entry_num == self.total:
+                            self.progress.emit(entry_num, self.total)
+            else:
+                with open(self.file_path, "w", encoding="utf-8") as f:
+                    f.write(f"AlphaNumeric Pattern Series - Starting Value: {self.start_val}\n")
+                    if self.mantra:
+                        f.write(f"Mantra or Doc Text: {self.mantra}\n")
+                    f.write(f"Total Generated Entries: {self.total:,}\n")
+                    f.write("Sequence\tFormatted Expression\n")
+                    f.write("=" * 100 + "\n")
+                    for entry_num, seq, expr in self.entries_iter:
+                        if self._is_cancelled:
+                            break
+                        f.write(f"{seq}\t{expr}\n")
+                        written = entry_num
+                        if entry_num % step == 0 or entry_num == self.total:
+                            self.progress.emit(entry_num, self.total)
+
+            if not self._is_cancelled:
+                self.finished.emit(written, self.file_path, self.fmt)
+        except Exception as exc:
+            self.error.emit(str(exc))
+
+
+class DatabaseStatsWorker(QThread):
+    """
+    Background worker that collects active database + chunk shard statistics
+    and recent batch metadata without freezing the UI thread.
+    """
+
+    finished = Signal(dict)  # {"stats": ..., "recent_batches": ...}
+    error = Signal(str)
+
+    def __init__(self, db_manager: DatabaseManager, limit: int = 8, parent=None):
+        super().__init__(parent)
+        self.db_manager = db_manager
+        self.limit = limit
+
+    def run(self):
+        import os
+
+        try:
+            db_path = self.db_manager.db_path
+            active_size = os.path.getsize(db_path) if os.path.isfile(db_path) else 0
+            active_batches = self.db_manager.get_batches_count()
+            shards = self.db_manager.get_shards()
+            active_entries = self.db_manager.get_total_entries_count()
+            recent = self.db_manager.get_batches(limit=self.limit, offset=0)
+            self.finished.emit({
+                "stats": {
+                    "active_size_bytes": active_size,
+                    "active_batches": active_batches,
+                    "chunk_count": len(shards),
+                    "active_entries": active_entries,
+                },
+                "recent_batches": recent,
+            })
+        except Exception as exc:
+            self.error.emit(str(exc))
+

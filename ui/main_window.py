@@ -1,31 +1,26 @@
 """
 Main Window for AlphaNumeric Pattern Series Generator.
 
-Windows 11 Fluent-inspired desktop interface for:
-- Entering persistent Mantra or Document Text
-- Entering starting values and requested counts
-- Dynamic live preview of exact mathematical expressions
-- High-performance background generation of up to 10,000,000 series entries
-- Two-column spreadsheet-style table displaying latest 50 entries with instant virtual scrolling
-- SQLite database persistence with duplicate save protection and mantra association
-- Dedicated database viewer and batch inspection
-- Full clipboard copying and UTF-8 TXT/CSV exporting
-- Light, Dark, and Windows System theme support
+Windows 11 Precision Studio desktop shell featuring:
+- Dark mode primary palette with one-click Light mode toggle & Windows System sync
+- Smoothly collapsible left Navigation Rail (Generator, Database, Notes, Compute, About)
+- Fixed 56px Top Header Bar with breadcrumb telemetry, theme switcher, sound toggle & About
+- Modular 1px-bordered, 8px-rounded content cards on a strict 8px spacing grid
+- Asynchronous QThread background workers so heavy generation, DB I/O, and exports never freeze UI
 """
 
-import csv
 import os
 import shutil
 import subprocess
 import sys
 import time
 from datetime import datetime
-from typing import Any, List, Optional
-from PySide6.QtCore import Qt, QModelIndex, QTimer
-from PySide6.QtGui import QFont, QGuiApplication, QIcon, QKeySequence, QShortcut
+from typing import Any, Dict, List, Optional
+
+from PySide6.QtCore import QModelIndex, QSize, Qt, QTimer
+from PySide6.QtGui import QFont, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
-    QComboBox,
     QDialog,
     QFileDialog,
     QFrame,
@@ -35,10 +30,12 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMainWindow,
     QMessageBox,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QSlider,
     QSpinBox,
-    QSplitter,
+    QStackedWidget,
     QStatusBar,
     QTableView,
     QVBoxLayout,
@@ -46,25 +43,30 @@ from PySide6.QtWidgets import (
 )
 
 from core.expression_formatter import format_expression
-from core.sequence_generator import (
-    MAX_ENTRIES_LIMIT,
-    generate_sequence_codes,
-    split_start_code,
-)
+from core.sequence_generator import MAX_ENTRIES_LIMIT, split_start_code
 from database.database_manager import DatabaseManager
-from ui.about_dialog import AboutDialog, resolve_asset_file
+from ui.about_dialog import AboutDialog, DocumentationDialog, resolve_asset_file
 from ui.cpu_cores_dialog import CpuCoresDialog
 from ui.database_window import DatabaseWindow
+from ui.db_chunks_dialog import DbChunksDialog, _fmt_size
+from ui.fluent_widgets import ModularCard, NavigationRail, TelemetryTile, TopHeaderBar
+from ui.icons import render_svg_icon
 from ui.import_dialog import ImportDatabaseDialog
 from ui.notes_window import NotesWindow
-from ui.styles import get_stylesheet
-from ui.table_models import SpreadsheetTableModel
-from ui.workers import DatabaseSaveWorker, GenerationWorker
+from ui.styles import apply_windows_titlebar_theme, get_palette, get_stylesheet
+from ui.table_models import BatchSummaryTableModel, SpreadsheetTableModel
+from ui.workers import (
+    DatabaseSaveWorker,
+    DatabaseStatsWorker,
+    GenerationWorker,
+    SeriesExportWorker,
+)
 
 
 class MainWindow(QMainWindow):
     """
-    Main application window.
+    Modern Windows 11 desktop application shell with collapsible navigation rail,
+    modular content cards, and background-isolated worker execution.
     """
 
     def __init__(self, db_manager: Optional[DatabaseManager] = None):
@@ -72,14 +74,17 @@ class MainWindow(QMainWindow):
         self.db_manager = db_manager or DatabaseManager()
 
         self.setWindowTitle("AlphaNumeric Pattern Series Generator")
-        self.resize(1180, 840)
-        self.setMinimumSize(880, 680)
+        self.resize(1260, 860)
+        self.setMinimumSize(940, 700)
 
-        # State tracking
-        self.current_theme = "light"
+        # State tracking (Dark mode primary by default per DESIGN.md)
+        saved_theme = self.db_manager.get_setting("theme_mode", default="dark")
+        self.current_theme: str = saved_theme if saved_theme in ("dark", "light", "system") else "dark"
         self.current_batch_saved_id: Optional[int] = None
         self.generation_worker: Optional[GenerationWorker] = None
         self.save_worker: Optional[DatabaseSaveWorker] = None
+        self.export_worker: Optional[SeriesExportWorker] = None
+        self.db_stats_worker: Optional[DatabaseStatsWorker] = None
         self.notes_window: Optional[NotesWindow] = None
 
         # Multi-core hardware allocation
@@ -101,313 +106,73 @@ class MainWindow(QMainWindow):
         self._last_sound_time: float = 0.0
 
         self.table_model = SpreadsheetTableModel(self)
+        self._embedded_db_model = BatchSummaryTableModel(self)
 
         self._init_ui()
-        self._set_theme("light")
+        self._sync_theme_controls(self.current_theme)
+        self._set_theme(self.current_theme, persist=False)
         self._update_preview()
         self._load_existing_database_state()
+        self._load_embedded_notes()
 
         # Keyboard shortcuts
         QShortcut(QKeySequence("Ctrl+C"), self, self._on_copy_shortcut)
         QShortcut(QKeySequence("Return"), self, self._on_return_pressed)
+        QShortcut(QKeySequence("Ctrl+B"), self, self.nav_rail.toggle_collapsed)
+
+    # ------------------------------------------------------------------
+    # Shell Construction
+    # ------------------------------------------------------------------
 
     def _init_ui(self):
-        # Central widget
         central = QWidget()
         self.setCentralWidget(central)
-        main_layout = QVBoxLayout(central)
-        main_layout.setContentsMargins(20, 16, 20, 14)
-        main_layout.setSpacing(12)
+        root_layout = QVBoxLayout(central)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
 
-        # 1. Header Section
-        header_card = QFrame()
-        header_card.setObjectName("CardFrame")
-        header_layout = QHBoxLayout(header_card)
-        header_layout.setContentsMargins(18, 12, 18, 12)
+        # 1. Fixed 56px Top Header Bar
+        self.header_bar = TopHeaderBar(self)
+        self.theme_combo = self.header_bar.theme_combo
+        self.theme_toggle_btn = self.header_bar.theme_toggle_btn
+        self.sound_btn = self.header_bar.sound_btn
+        self.about_btn = self.header_bar.about_btn
 
-        header_text_col = QVBoxLayout()
-        header_text_col.setSpacing(3)
-        title_label = QLabel("AlphaNumeric Pattern Series Generator")
-        title_label.setObjectName("HeaderTitle")
-        subtitle_label = QLabel(
-            "Generate, format, manage and store alphanumeric mathematical sequences."
-        )
-        subtitle_label.setObjectName("HeaderSubtitle")
-        header_text_col.addWidget(title_label)
-        header_text_col.addWidget(subtitle_label)
-        header_layout.addLayout(header_text_col)
-
-        header_layout.addStretch()
-
-        # Theme selector in header
-        theme_box = QHBoxLayout()
-        theme_box.setSpacing(6)
-        theme_lbl = QLabel("Theme:")
-        theme_lbl.setObjectName("SectionHeader")
-        theme_box.addWidget(theme_lbl)
-
-        self.theme_combo = QComboBox()
-        self.theme_combo.addItem("Light", "light")
-        self.theme_combo.addItem("Dark", "dark")
-        self.theme_combo.addItem("Windows System", "system")
         self.theme_combo.currentIndexChanged.connect(self._on_theme_changed)
-        theme_box.addWidget(self.theme_combo)
-
-        self.sound_btn = QPushButton()
-        self._update_sound_btn_text()
-        self.sound_btn.setToolTip("Toggle completion sound when saving generated series to the database")
+        self.theme_toggle_btn.clicked.connect(self.toggle_dark_light_theme)
         self.sound_btn.clicked.connect(self.toggle_sound)
-        theme_box.addWidget(self.sound_btn)
-
-        self.about_btn = QPushButton("ℹ About")
-        self.about_btn.setToolTip("View App Details, How to Use Guide, Developer Info & Complete Documentation")
         self.about_btn.clicked.connect(self.open_about_dialog)
-        theme_box.addWidget(self.about_btn)
+        self._update_sound_btn_text()
 
-        header_layout.addLayout(theme_box)
+        root_layout.addWidget(self.header_bar)
 
-        main_layout.addWidget(header_card)
+        # 2. Body Area: Collapsible Left Navigation Rail + Multi-Page Workspace
+        body_row = QHBoxLayout()
+        body_row.setContentsMargins(0, 0, 0, 0)
+        body_row.setSpacing(0)
 
-        # 2. Input Section Card
-        input_card = QFrame()
-        input_card.setObjectName("CardFrame")
-        input_layout = QVBoxLayout(input_card)
-        input_layout.setContentsMargins(18, 14, 18, 14)
-        input_layout.setSpacing(10)
+        self.nav_rail = NavigationRail(self)
+        self.nav_rail.add_nav_item("generator", "Generator", "generator")
+        self.nav_rail.add_nav_item("database", "Database", "database")
+        self.nav_rail.add_nav_item("notes", "Notes", "notes")
+        self.nav_rail.add_nav_item("performance", "Compute", "cpu")
+        self.nav_rail.add_nav_item("about", "About & Docs", "info", bottom=True)
+        self.nav_rail.page_selected.connect(self._on_nav_page_selected)
+        body_row.addWidget(self.nav_rail)
 
-        # 2A. Mantra or Doc Text row (positioned just above Starting Value with matching size)
-        mantra_row = QHBoxLayout()
-        mantra_row.setSpacing(16)
+        self.workspace_stack = QStackedWidget()
+        self.workspace_stack.addWidget(self._build_generator_page())     # 0
+        self.workspace_stack.addWidget(self._build_database_page())      # 1
+        self.workspace_stack.addWidget(self._build_notes_page())         # 2
+        self.workspace_stack.addWidget(self._build_performance_page())   # 3
+        self.workspace_stack.addWidget(self._build_about_page())         # 4
+        body_row.addWidget(self.workspace_stack, stretch=1)
 
-        mantra_col = QVBoxLayout()
-        mantra_col.setSpacing(4)
-        mantra_lbl = QLabel("Mantra or Doc Text:")
-        mantra_lbl.setObjectName("SectionHeader")
-        mantra_hint = QLabel("Enter alphanumeric text (persisted across sessions & saved with batches)")
-        mantra_hint.setObjectName("HeaderSubtitle")
-        self.mantra_input = QLineEdit()
-        self.mantra_input.setPlaceholderText("Enter alphanumeric mantra or document text...")
-        # Load persistent value from database settings
-        saved_mantra = self.db_manager.get_setting("mantra_text", default="")
-        self.mantra_input.setText(saved_mantra)
-        self.mantra_input.textChanged.connect(self._on_mantra_text_changed)
-        mantra_col.addWidget(mantra_lbl)
-        mantra_col.addWidget(self.mantra_input)
-        mantra_col.addWidget(mantra_hint)
-        mantra_row.addLayout(mantra_col, stretch=3)
+        root_layout.addLayout(body_row, stretch=1)
 
-        mantra_action_col = QVBoxLayout()
-        mantra_action_col.setSpacing(4)
-        mantra_action_lbl = QLabel("Persistence:")
-        mantra_action_lbl.setObjectName("SectionHeader")
-        self.save_mantra_btn = QPushButton("Save Mantra")
-        self.save_mantra_btn.clicked.connect(self._manual_save_mantra)
-        self.mantra_status_lbl = QLabel("Auto-saved to DB")
-        self.mantra_status_lbl.setObjectName("HeaderSubtitle")
-        mantra_action_col.addWidget(mantra_action_lbl)
-        mantra_action_col.addWidget(self.save_mantra_btn)
-        mantra_action_col.addWidget(self.mantra_status_lbl)
-        mantra_row.addLayout(mantra_action_col, stretch=1)
+        self.nav_rail.select_item("generator")
 
-        input_layout.addLayout(mantra_row)
-
-        # 2B. Starting Value and Number of Entries row
-        inputs_row = QHBoxLayout()
-        inputs_row.setSpacing(16)
-
-        # Starting Value field
-        start_col = QVBoxLayout()
-        start_col.setSpacing(4)
-        start_lbl = QLabel("Starting Value:")
-        start_lbl.setObjectName("SectionHeader")
-        start_hint = QLabel("e.g., A1JAVRIP, A1A, A1Z, ABC123XYZ")
-        start_hint.setObjectName("HeaderSubtitle")
-        self.start_input = QLineEdit()
-        self.start_input.setText("A1JAVRIP")
-        self.start_input.setPlaceholderText("Enter starting code (e.g. A1JAVRIP)")
-        self.start_input.textChanged.connect(self._on_start_value_changed)
-        start_col.addWidget(start_lbl)
-        start_col.addWidget(self.start_input)
-        start_col.addWidget(start_hint)
-        inputs_row.addLayout(start_col, stretch=3)
-
-        # Number of Entries field
-        count_col = QVBoxLayout()
-        count_col.setSpacing(4)
-        count_lbl = QLabel("Number of Entries:")
-        count_lbl.setObjectName("SectionHeader")
-        count_hint = QLabel(f"Up to {MAX_ENTRIES_LIMIT:,} entries")
-        count_hint.setObjectName("HeaderSubtitle")
-        self.count_input = QSpinBox()
-        self.count_input.setRange(1, MAX_ENTRIES_LIMIT)
-        self.count_input.setValue(1000)
-        self.count_input.setSingleStep(100)
-        count_col.addWidget(count_lbl)
-        count_col.addWidget(self.count_input)
-        count_col.addWidget(count_hint)
-        inputs_row.addLayout(count_col, stretch=1)
-
-        input_layout.addLayout(inputs_row)
-
-        # 3. Preview Section
-        preview_frame = QFrame()
-        preview_frame.setObjectName("PreviewCard")
-        preview_layout = QVBoxLayout(preview_frame)
-        preview_layout.setContentsMargins(12, 8, 12, 8)
-        preview_layout.setSpacing(4)
-
-        preview_header_row = QHBoxLayout()
-        preview_title = QLabel("OUTPUT PATTERN PREVIEW (First Expression)")
-        preview_title.setObjectName("SectionHeader")
-        preview_header_row.addWidget(preview_title)
-        preview_header_row.addStretch()
-
-        self.preview_badge = QLabel("Live Formula")
-        self.preview_badge.setObjectName("BadgeLabel")
-        preview_header_row.addWidget(self.preview_badge)
-        preview_layout.addLayout(preview_header_row)
-
-        self.preview_text = QLabel()
-        self.preview_text.setObjectName("PreviewLabel")
-        self.preview_text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        preview_layout.addWidget(self.preview_text)
-
-        input_layout.addWidget(preview_frame)
-
-        # 4. Action Buttons Row
-        btn_row = QHBoxLayout()
-        btn_row.setSpacing(10)
-
-        self.generate_btn = QPushButton("Generate Series")
-        self.generate_btn.setObjectName("PrimaryButton")
-        self.generate_btn.setMinimumHeight(38)
-        self.generate_btn.clicked.connect(self.generate_series)
-        btn_row.addWidget(self.generate_btn)
-
-        self.save_btn = QPushButton("Save Generated Entries to Database")
-        self.save_btn.setObjectName("SuccessButton")
-        self.save_btn.setMinimumHeight(38)
-        self.save_btn.clicked.connect(self.save_to_database)
-        btn_row.addWidget(self.save_btn)
-
-        self.autofill_start_btn = QPushButton("Use Latest Sequence as Start")
-        self.autofill_start_btn.setMinimumHeight(38)
-        self.autofill_start_btn.setToolTip("Auto-fill Starting Value with the latest sequence entry from the current series or database")
-        self.autofill_start_btn.clicked.connect(self.autofill_start_with_latest_sequence)
-        btn_row.addWidget(self.autofill_start_btn)
-
-        self.view_db_btn = QPushButton("View Saved Database")
-        self.view_db_btn.setMinimumHeight(38)
-        self.view_db_btn.clicked.connect(self.open_database_viewer)
-        btn_row.addWidget(self.view_db_btn)
-
-        self.backup_btn = QPushButton("Backup Database")
-        self.backup_btn.setMinimumHeight(38)
-        self.backup_btn.setToolTip("Back up the database to a user-specified folder or drive")
-        self.backup_btn.clicked.connect(self.backup_database)
-        btn_row.addWidget(self.backup_btn)
-
-        self.import_btn = QPushButton("Import Database")
-        self.import_btn.setMinimumHeight(38)
-        self.import_btn.setToolTip("Import or restore database batches from a backup file")
-        self.import_btn.clicked.connect(self.import_database)
-        btn_row.addWidget(self.import_btn)
-
-        self.clear_btn = QPushButton("Clear")
-        self.clear_btn.setMinimumHeight(38)
-        self.clear_btn.clicked.connect(self.clear_all)
-        btn_row.addWidget(self.clear_btn)
-
-        self.notes_btn = QPushButton("Notes")
-        self.notes_btn.setMinimumHeight(38)
-        self.notes_btn.setToolTip("Open notepad window for persistent notes and documentation")
-        self.notes_btn.clicked.connect(self.open_notes_window)
-        btn_row.addWidget(self.notes_btn)
-
-        # CPU Cores Button (just right to Notes button)
-        self.cpu_cores_btn = QPushButton()
-        self.cpu_cores_btn.setMinimumHeight(38)
-        self._update_cpu_cores_btn_text()
-        self.cpu_cores_btn.setToolTip("Configure number of CPU cores and threads to use for parallel generation")
-        self.cpu_cores_btn.clicked.connect(self.open_cpu_cores_dialog)
-        btn_row.addWidget(self.cpu_cores_btn)
-
-        # Auto Button (just right to CPU Cores button)
-        self.auto_btn = QPushButton("▶ Auto")
-        self.auto_btn.setMinimumHeight(38)
-        self.auto_btn.setToolTip(
-            "Automatically chain in a continuous loop:\n"
-            "1. Use Latest Sequence as Start\n"
-            "2. Generate Series\n"
-            "3. Save Generated Entries to Database\n\n"
-            "Click to start. Click again anytime to stop."
-        )
-        self.auto_btn.clicked.connect(self.toggle_auto)
-        btn_row.addWidget(self.auto_btn)
-
-        btn_row.addStretch()
-
-        input_layout.addLayout(btn_row)
-        main_layout.addWidget(input_card)
-
-        # 5. Main Results Section (Spreadsheet-Style Table)
-        results_card = QFrame()
-        results_card.setObjectName("CardFrame")
-        results_layout = QVBoxLayout(results_card)
-        results_layout.setContentsMargins(14, 12, 14, 12)
-        results_layout.setSpacing(10)
-
-        results_header = QHBoxLayout()
-        results_title = QLabel("Generated Series Spreadsheet (Latest at Top — Descending)")
-        results_title.setObjectName("SectionHeader")
-        results_header.addWidget(results_title)
-
-        self.results_badge = QLabel("Ready")
-        self.results_badge.setObjectName("BadgeLabel")
-        results_header.addWidget(self.results_badge)
-        results_header.addStretch()
-
-        results_layout.addLayout(results_header)
-
-        # Table View
-        self.table_view = QTableView()
-        self.table_view.setModel(self.table_model)
-        self.table_view.setShowGrid(True)
-        self.table_view.setAlternatingRowColors(False)
-        self.table_view.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
-        self.table_view.setSelectionMode(QTableView.SelectionMode.ExtendedSelection)
-        self.table_view.verticalHeader().setDefaultSectionSize(32)
-        self.table_view.verticalHeader().setVisible(True)
-
-        header = self.table_view.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        self.table_view.setColumnWidth(0, 160)
-
-        results_layout.addWidget(self.table_view, stretch=1)
-
-        # 6. Bottom Toolbar
-        bottom_toolbar = QHBoxLayout()
-        bottom_toolbar.setSpacing(10)
-
-        self.copy_btn = QPushButton("Copy Displayed Rows")
-        self.copy_btn.clicked.connect(self.copy_rows)
-        bottom_toolbar.addWidget(self.copy_btn)
-
-        self.export_txt_btn = QPushButton("Export Full TXT")
-        self.export_txt_btn.clicked.connect(self.export_txt)
-        bottom_toolbar.addWidget(self.export_txt_btn)
-
-        self.export_csv_btn = QPushButton("Export Full CSV")
-        self.export_csv_btn.clicked.connect(self.export_csv)
-        bottom_toolbar.addWidget(self.export_csv_btn)
-
-        bottom_toolbar.addStretch()
-        results_layout.addLayout(bottom_toolbar)
-
-        main_layout.addWidget(results_card, stretch=1)
-
-        # 7. Status Bar
+        # 3. Telemetry Status Bar
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
 
@@ -422,27 +187,612 @@ class MainWindow(QMainWindow):
         self.status_bar.addWidget(self.status_last, 1)
         self.status_bar.addWidget(self.status_saved, 1)
 
-        # Progress bar in status area
         self.progress_bar = QProgressBar()
         self.progress_bar.setVisible(False)
         self.progress_bar.setFixedWidth(180)
         self.status_bar.addPermanentWidget(self.progress_bar)
         self.status_bar.addPermanentWidget(self.status_db_path)
 
-    def _set_theme(self, theme_mode: str):
+    # ------------------------------------------------------------------
+    # Page Builders (Modular Cards on 8px Grid)
+    # ------------------------------------------------------------------
+
+    def _build_generator_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(24, 16, 24, 16)
+        layout.setSpacing(16)
+
+        # Top Bento Row: Parameters Card (left) + Live Formula & Telemetry Card (right)
+        top_bento = QHBoxLayout()
+        top_bento.setSpacing(16)
+
+        # --- Left Card: Sequence Inputs & Execution ---
+        input_card = ModularCard("Sequence Parameters", "Configure", padding=16, spacing=12)
+
+        # Mantra / Document Text Row
+        mantra_row = QHBoxLayout()
+        mantra_row.setSpacing(8)
+
+        mantra_col = QVBoxLayout()
+        mantra_col.setSpacing(4)
+        mantra_lbl = QLabel("Mantra or Doc Text")
+        mantra_lbl.setObjectName("SectionHeader")
+        self.mantra_input = QLineEdit()
+        self.mantra_input.setPlaceholderText("Enter alphanumeric mantra or document text...")
+        saved_mantra = self.db_manager.get_setting("mantra_text", default="")
+        self.mantra_input.setText(saved_mantra)
+        self.mantra_input.textChanged.connect(self._on_mantra_text_changed)
+        mantra_hint = QLabel("Persisted across sessions and stamped onto saved SQLite batches")
+        mantra_hint.setObjectName("HeaderSubtitle")
+        mantra_col.addWidget(mantra_lbl)
+        mantra_col.addWidget(self.mantra_input)
+        mantra_col.addWidget(mantra_hint)
+        mantra_row.addLayout(mantra_col, stretch=3)
+
+        mantra_action_col = QVBoxLayout()
+        mantra_action_col.setSpacing(4)
+        mantra_action_lbl = QLabel("Persistence")
+        mantra_action_lbl.setObjectName("SectionHeader")
+        self.save_mantra_btn = QPushButton("Save Mantra")
+        self.save_mantra_btn.setMinimumHeight(36)
+        self.save_mantra_btn.clicked.connect(self._manual_save_mantra)
+        self.mantra_status_lbl = QLabel("Auto-saved to DB")
+        self.mantra_status_lbl.setObjectName("HeaderSubtitle")
+        mantra_action_col.addWidget(mantra_action_lbl)
+        mantra_action_col.addWidget(self.save_mantra_btn)
+        mantra_action_col.addWidget(self.mantra_status_lbl)
+        mantra_row.addLayout(mantra_action_col, stretch=1)
+
+        input_card.body_layout.addLayout(mantra_row)
+
+        # Starting Value + Entry Count Row
+        params_row = QHBoxLayout()
+        params_row.setSpacing(12)
+
+        start_col = QVBoxLayout()
+        start_col.setSpacing(4)
+        start_lbl = QLabel("Starting Value")
+        start_lbl.setObjectName("SectionHeader")
+        self.start_input = QLineEdit()
+        self.start_input.setObjectName("CodeInput")
+        self.start_input.setText("A1JAVRIP")
+        self.start_input.setPlaceholderText("Enter starting code (e.g. A1JAVRIP)")
+        self.start_input.textChanged.connect(self._on_start_value_changed)
+        start_hint = QLabel("Examples: A1JAVRIP, A1A, A1Z, ABC123XYZ")
+        start_hint.setObjectName("HeaderSubtitle")
+        start_col.addWidget(start_lbl)
+        start_col.addWidget(self.start_input)
+        start_col.addWidget(start_hint)
+        params_row.addLayout(start_col, stretch=3)
+
+        count_col = QVBoxLayout()
+        count_col.setSpacing(4)
+        count_lbl = QLabel("Number of Entries")
+        count_lbl.setObjectName("SectionHeader")
+
+        self.count_input = QSpinBox()
+        self.count_input.setRange(1, MAX_ENTRIES_LIMIT)
+        self.count_input.setValue(1000)
+        self.count_input.setSingleStep(100)
+
+        count_bottom = QHBoxLayout()
+        count_bottom.setSpacing(6)
+        count_hint = QLabel("Quick presets:")
+        count_hint.setObjectName("HeaderSubtitle")
+        count_bottom.addWidget(count_hint)
+        for label_txt, val in (("1K", 1_000), ("10K", 10_000), ("100K", 100_000), ("1M", 1_000_000)):
+            chip = QPushButton(label_txt)
+            chip.setObjectName("PresetChipBtn")
+            chip.setCursor(Qt.CursorShape.PointingHandCursor)
+            chip.clicked.connect(lambda _chk=False, v=val: self.count_input.setValue(v))
+            count_bottom.addWidget(chip)
+        count_bottom.addStretch()
+
+        count_col.addWidget(count_lbl)
+        count_col.addWidget(self.count_input)
+        count_col.addLayout(count_bottom)
+        params_row.addLayout(count_col, stretch=2)
+
+        input_card.body_layout.addLayout(params_row)
+
+        # Focused Primary Action Strip (2 clean rows so zero labels ever truncate)
+        primary_actions = QHBoxLayout()
+        primary_actions.setSpacing(8)
+
+        self.generate_btn = QPushButton("Generate Series")
+        self.generate_btn.setObjectName("PrimaryButton")
+        self.generate_btn.setMinimumHeight(36)
+        self.generate_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.generate_btn.clicked.connect(self.generate_series)
+        primary_actions.addWidget(self.generate_btn)
+
+        self.save_btn = QPushButton("Save Generated Entries to Database")
+        self.save_btn.setObjectName("SuccessButton")
+        self.save_btn.setMinimumHeight(36)
+        self.save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.save_btn.clicked.connect(self.save_to_database)
+        primary_actions.addWidget(self.save_btn)
+        primary_actions.addStretch()
+        input_card.body_layout.addLayout(primary_actions)
+
+        secondary_actions = QHBoxLayout()
+        secondary_actions.setSpacing(8)
+
+        self.autofill_start_btn = QPushButton("Use Latest Sequence as Start")
+        self.autofill_start_btn.setMinimumHeight(34)
+        self.autofill_start_btn.setToolTip(
+            "Auto-fill Starting Value with the latest sequence entry from the current series or database"
+        )
+        self.autofill_start_btn.clicked.connect(self.autofill_start_with_latest_sequence)
+        secondary_actions.addWidget(self.autofill_start_btn)
+
+        self.clear_btn = QPushButton("Clear")
+        self.clear_btn.setMinimumHeight(34)
+        self.clear_btn.clicked.connect(self.clear_all)
+        secondary_actions.addWidget(self.clear_btn)
+
+        self.auto_btn = QPushButton("▶ Auto")
+        self.auto_btn.setMinimumHeight(34)
+        self.auto_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.auto_btn.setToolTip(
+            "Automatically chain in a continuous loop:\n"
+            "1. Use Latest Sequence as Start\n"
+            "2. Generate Series\n"
+            "3. Save Generated Entries to Database\n\n"
+            "Click to start. Click again anytime to stop."
+        )
+        self.auto_btn.clicked.connect(self.toggle_auto)
+        secondary_actions.addWidget(self.auto_btn)
+
+        secondary_actions.addStretch()
+        input_card.body_layout.addLayout(secondary_actions)
+
+        top_bento.addWidget(input_card, stretch=3)
+
+        # --- Right Card: Live Formula Anchor & Quick Tools ---
+        formula_card = ModularCard("Live Formula & Telemetry", "", padding=16, spacing=12)
+
+        preview_frame = QFrame()
+        preview_frame.setObjectName("PreviewCard")
+        preview_layout = QVBoxLayout(preview_frame)
+        preview_layout.setContentsMargins(16, 12, 16, 12)
+        preview_layout.setSpacing(6)
+
+        preview_hdr = QHBoxLayout()
+        preview_hdr.setSpacing(8)
+        preview_title = QLabel("OUTPUT PATTERN PREVIEW")
+        preview_title.setObjectName("HeaderSubtitle")
+        preview_title.setStyleSheet("font-size: 11px; font-weight: 700; letter-spacing: 0.6px;")
+        preview_hdr.addWidget(preview_title)
+        preview_hdr.addStretch()
+
+        self.preview_badge = QLabel("Live Formula")
+        self.preview_badge.setObjectName("BadgeLabel")
+        preview_hdr.addWidget(self.preview_badge)
+        preview_layout.addLayout(preview_hdr)
+
+        self.preview_text = QLabel()
+        self.preview_text.setObjectName("PreviewLabel")
+        self.preview_text.setWordWrap(True)
+        self.preview_text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        preview_layout.addWidget(self.preview_text)
+        formula_card.body_layout.addWidget(preview_frame)
+
+        # 2x2 Telemetry Strip
+        tiles_row1 = QHBoxLayout()
+        tiles_row1.setSpacing(8)
+        self.tile_entries = TelemetryTile("Generated", "0")
+        self.tile_latest = TelemetryTile("Latest Code", "None")
+        tiles_row1.addWidget(self.tile_entries)
+        tiles_row1.addWidget(self.tile_latest)
+        formula_card.body_layout.addLayout(tiles_row1)
+
+        # Workspace Quick Utility Strip (2 clean rows, never clipped)
+        tools_row = QHBoxLayout()
+        tools_row.setSpacing(8)
+
+        self.view_db_btn = QPushButton("View Saved Database")
+        self.view_db_btn.setMinimumHeight(34)
+        self.view_db_btn.clicked.connect(self.open_database_viewer)
+        tools_row.addWidget(self.view_db_btn)
+
+        self.backup_btn = QPushButton("Backup Database")
+        self.backup_btn.setMinimumHeight(34)
+        self.backup_btn.setToolTip("Back up the database to a user-specified folder or drive")
+        self.backup_btn.clicked.connect(self.backup_database)
+        tools_row.addWidget(self.backup_btn)
+        tools_row.addStretch()
+
+        formula_card.body_layout.addLayout(tools_row)
+
+        tools_row2 = QHBoxLayout()
+        tools_row2.setSpacing(8)
+
+        self.import_btn = QPushButton("Import Database")
+        self.import_btn.setMinimumHeight(34)
+        self.import_btn.setToolTip("Import or restore database batches from a backup file")
+        self.import_btn.clicked.connect(self.import_database)
+        tools_row2.addWidget(self.import_btn)
+
+        self.notes_btn = QPushButton("Notes")
+        self.notes_btn.setMinimumHeight(34)
+        self.notes_btn.setToolTip("Open notepad window for persistent notes and documentation")
+        self.notes_btn.clicked.connect(self.open_notes_window)
+        tools_row2.addWidget(self.notes_btn)
+
+        self.cpu_cores_btn = QPushButton()
+        self.cpu_cores_btn.setMinimumHeight(34)
+        self._update_cpu_cores_btn_text()
+        self.cpu_cores_btn.setToolTip("Configure CPU cores and threads used for parallel generation")
+        self.cpu_cores_btn.clicked.connect(self.open_cpu_cores_dialog)
+        tools_row2.addWidget(self.cpu_cores_btn)
+        tools_row2.addStretch()
+
+        formula_card.body_layout.addLayout(tools_row2)
+
+        top_bento.addWidget(formula_card, stretch=2)
+        layout.addLayout(top_bento)
+
+        # --- Bottom Full-Width Card: Generated Series Spreadsheet ---
+        results_card = ModularCard(
+            "Generated Series Spreadsheet (Latest at Top — Descending)",
+            "Ready",
+            padding=16,
+            spacing=12,
+        )
+        self.results_badge = results_card.badge_label
+
+        self.table_view = QTableView()
+        self.table_view.setModel(self.table_model)
+        self.table_view.setShowGrid(True)
+        self.table_view.setAlternatingRowColors(False)
+        self.table_view.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
+        self.table_view.setSelectionMode(QTableView.SelectionMode.ExtendedSelection)
+        self.table_view.verticalHeader().setDefaultSectionSize(32)
+        self.table_view.verticalHeader().setVisible(True)
+
+        header = self.table_view.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.table_view.setColumnWidth(0, 176)
+
+        results_card.body_layout.addWidget(self.table_view, stretch=1)
+
+        # Card Footer Export Bar (uncluttered, zero title truncation)
+        export_bar = QHBoxLayout()
+        export_bar.setSpacing(8)
+
+        self.copy_btn = QPushButton("Copy Displayed Rows")
+        self.copy_btn.setMinimumHeight(34)
+        self.copy_btn.clicked.connect(self.copy_rows)
+        export_bar.addWidget(self.copy_btn)
+
+        self.export_txt_btn = QPushButton("Export Full TXT")
+        self.export_txt_btn.setMinimumHeight(34)
+        self.export_txt_btn.clicked.connect(self.export_txt)
+        export_bar.addWidget(self.export_txt_btn)
+
+        self.export_csv_btn = QPushButton("Export Full CSV")
+        self.export_csv_btn.setMinimumHeight(34)
+        self.export_csv_btn.clicked.connect(self.export_csv)
+        export_bar.addWidget(self.export_csv_btn)
+
+        export_bar.addStretch()
+        results_card.body_layout.addLayout(export_bar)
+        layout.addWidget(results_card, stretch=1)
+
+        return page
+
+    def _build_database_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(24, 16, 24, 16)
+        layout.setSpacing(16)
+
+        stats_card = ModularCard("Database Storage & Sharding Overview", "SQLite", padding=16, spacing=12)
+        tiles_row = QHBoxLayout()
+        tiles_row.setSpacing(12)
+        self.db_tile_active_size = TelemetryTile("Active DB Size", "-")
+        self.db_tile_active_batches = TelemetryTile("Active Batches", "-")
+        self.db_tile_chunks = TelemetryTile("Archived Chunks", "-")
+        self.db_tile_total_entries = TelemetryTile("Total Stored Entries", "-")
+        tiles_row.addWidget(self.db_tile_active_size)
+        tiles_row.addWidget(self.db_tile_active_batches)
+        tiles_row.addWidget(self.db_tile_chunks)
+        tiles_row.addWidget(self.db_tile_total_entries)
+        stats_card.body_layout.addLayout(tiles_row)
+
+        actions_row = QHBoxLayout()
+        actions_row.setSpacing(8)
+
+        open_explorer_btn = QPushButton("Open Full Database Explorer")
+        open_explorer_btn.setObjectName("PrimaryButton")
+        open_explorer_btn.setMinimumHeight(36)
+        open_explorer_btn.clicked.connect(self.open_database_viewer)
+        actions_row.addWidget(open_explorer_btn)
+
+        split_btn = QPushButton("Configure Split DB / Chunks...")
+        split_btn.setMinimumHeight(36)
+        split_btn.clicked.connect(self._open_chunks_dialog_from_page)
+        actions_row.addWidget(split_btn)
+
+        bkp_btn = QPushButton("Backup Database...")
+        bkp_btn.setMinimumHeight(36)
+        bkp_btn.clicked.connect(self.backup_database)
+        actions_row.addWidget(bkp_btn)
+
+        imp_btn = QPushButton("Import / Restore...")
+        imp_btn.setMinimumHeight(36)
+        imp_btn.clicked.connect(self.import_database)
+        actions_row.addWidget(imp_btn)
+
+        refresh_btn = QPushButton("Refresh Stats")
+        refresh_btn.setMinimumHeight(36)
+        refresh_btn.clicked.connect(self._refresh_embedded_database_page)
+        actions_row.addWidget(refresh_btn)
+
+        actions_row.addStretch()
+        stats_card.body_layout.addLayout(actions_row)
+        layout.addWidget(stats_card)
+
+        recent_card = ModularCard(
+            "Recent Saved Batches (Double-click to Load into Generator)",
+            "Paginated",
+            padding=16,
+            spacing=12,
+        )
+        self.db_page_badge = recent_card.badge_label
+        self.embedded_db_table = QTableView()
+        self.embedded_db_table.setModel(self._embedded_db_model)
+        self.embedded_db_table.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
+        self.embedded_db_table.setSelectionMode(QTableView.SelectionMode.SingleSelection)
+        self.embedded_db_table.verticalHeader().setDefaultSectionSize(32)
+        self.embedded_db_table.verticalHeader().setVisible(False)
+        db_hdr = self.embedded_db_table.horizontalHeader()
+        db_hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        db_hdr.setStretchLastSection(True)
+        self.embedded_db_table.setColumnWidth(0, 76)
+        self.embedded_db_table.setColumnWidth(1, 152)
+        self.embedded_db_table.setColumnWidth(2, 128)
+        self.embedded_db_table.setColumnWidth(3, 180)
+        self.embedded_db_table.setColumnWidth(4, 112)
+        self.embedded_db_table.setColumnWidth(5, 132)
+        self.embedded_db_table.doubleClicked.connect(self._on_embedded_batch_double_clicked)
+        recent_card.body_layout.addWidget(self.embedded_db_table, stretch=1)
+        layout.addWidget(recent_card, stretch=1)
+
+        return page
+
+    def _build_notes_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(24, 16, 24, 16)
+        layout.setSpacing(16)
+
+        notes_card = ModularCard("Workspace Notepad", "SQLite Synced", padding=16, spacing=12)
+        self.notes_page_badge = notes_card.badge_label
+
+        popout_btn = QPushButton("Pop Out Floating Window")
+        popout_btn.setMinimumHeight(32)
+        popout_btn.clicked.connect(self.open_notes_window)
+        notes_card.header_row.addWidget(popout_btn)
+
+        self.embedded_notes_editor = QPlainTextEdit()
+        self.embedded_notes_editor.setPlaceholderText(
+            "Capture project formulas, sequence checkpoints, and notes here...\n"
+            "Click 'Save Notes to Database' anytime to store permanently in SQLite."
+        )
+        self.embedded_notes_editor.setFont(QFont("Segoe UI Variable Text", 11))
+        self.embedded_notes_editor.textChanged.connect(self._on_embedded_notes_changed)
+        notes_card.body_layout.addWidget(self.embedded_notes_editor, stretch=1)
+
+        footer = QHBoxLayout()
+        footer.setSpacing(8)
+        self.embedded_notes_stats = QLabel("0 characters | 0 words")
+        self.embedded_notes_stats.setObjectName("HeaderSubtitle")
+        footer.addWidget(self.embedded_notes_stats)
+        footer.addStretch()
+
+        save_notes_btn = QPushButton("Save Notes to Database")
+        save_notes_btn.setObjectName("SuccessButton")
+        save_notes_btn.setMinimumHeight(36)
+        save_notes_btn.clicked.connect(self._save_embedded_notes)
+        footer.addWidget(save_notes_btn)
+
+        notes_card.body_layout.addLayout(footer)
+        layout.addWidget(notes_card, stretch=1)
+        return page
+
+    def _build_performance_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(24, 16, 24, 16)
+        layout.setSpacing(16)
+
+        cpu_card = ModularCard("Parallel Execution & Threading", "Background QThread", padding=16, spacing=16)
+
+        tiles = QHBoxLayout()
+        tiles.setSpacing(12)
+        self.perf_tile_max = TelemetryTile("Logical CPU Cores", str(self.max_system_cores))
+        self.perf_tile_active = TelemetryTile("Allocated Cores", str(self.cpu_cores))
+        self.perf_tile_auto = TelemetryTile("Auto Loop Cycles", "0")
+        tiles.addWidget(self.perf_tile_max)
+        tiles.addWidget(self.perf_tile_active)
+        tiles.addWidget(self.perf_tile_auto)
+        cpu_card.body_layout.addLayout(tiles)
+
+        slider_row = QHBoxLayout()
+        slider_row.setSpacing(12)
+        lbl = QLabel("Dedicated Parallel Cores:")
+        lbl.setObjectName("SectionHeader")
+        slider_row.addWidget(lbl)
+
+        self.perf_slider = QSlider(Qt.Orientation.Horizontal)
+        self.perf_slider.setRange(1, self.max_system_cores)
+        self.perf_slider.setValue(self.cpu_cores)
+        self.perf_slider.setTickInterval(1)
+        self.perf_slider.valueChanged.connect(self._on_perf_cores_slider_changed)
+        slider_row.addWidget(self.perf_slider, stretch=1)
+
+        self.perf_cores_spin = QSpinBox()
+        self.perf_cores_spin.setRange(1, self.max_system_cores)
+        self.perf_cores_spin.setValue(self.cpu_cores)
+        self.perf_cores_spin.setFixedWidth(96)
+        self.perf_cores_spin.valueChanged.connect(self._on_perf_cores_slider_changed)
+        slider_row.addWidget(self.perf_cores_spin)
+        cpu_card.body_layout.addLayout(slider_row)
+
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(8)
+        for p_lbl, p_val in (
+            ("1 Core (Eco)", 1),
+            ("50% Balanced", max(1, self.max_system_cores // 2)),
+            (f"Max Performance ({self.max_system_cores})", self.max_system_cores),
+        ):
+            btn = QPushButton(p_lbl)
+            btn.setMinimumHeight(34)
+            btn.clicked.connect(lambda _c=False, v=p_val: self._apply_core_allocation(v))
+            preset_row.addWidget(btn)
+        preset_row.addStretch()
+        cpu_card.body_layout.addLayout(preset_row)
+
+        arch_note = QLabel(
+            "All sequence generation, virtual billion-row indexing, SQLite batch writes, database splitting, "
+            "and TXT/CSV exports execute inside isolated background QThread workers so the GUI never stalls."
+        )
+        arch_note.setObjectName("HeaderSubtitle")
+        arch_note.setWordWrap(True)
+        cpu_card.body_layout.addWidget(arch_note)
+
+        layout.addWidget(cpu_card)
+        layout.addStretch()
+        return page
+
+    def _build_about_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(24, 16, 24, 16)
+        layout.setSpacing(16)
+
+        about_card = ModularCard(
+            "AlphaNumeric Pattern Series Generator",
+            "Developed by Chotu TPP",
+            padding=16,
+            spacing=12,
+        )
+        desc = QLabel(
+            "High-speed mathematical series generator creating Knuth up-arrow formatted expressions "
+            "(up to 1,000,000,000 entries per batch) with sharded SQLite storage, automated continuous "
+            "looping, persistent Mantra association, and crisp Windows 11 Fluent ergonomics."
+        )
+        desc.setWordWrap(True)
+        desc.setObjectName("HeaderSubtitle")
+        about_card.body_layout.addWidget(desc)
+
+        guide = QLabel(
+            "Quick Guide:\n"
+            "• Generator View: Set Mantra/Doc Text, Starting Code (e.g. A1JAVRIP), and Entry Count, then click Generate Series.\n"
+            "• Database View: Inspect paginated batches, split large SQLite files into portable chunks, or backup/restore.\n"
+            "• Auto Mode: Chains Use Latest Sequence → Generate → Save cleanly in background worker threads."
+        )
+        guide.setWordWrap(True)
+        about_card.body_layout.addWidget(guide)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        open_about_btn = QPushButton("Open About Dialog")
+        open_about_btn.setMinimumHeight(36)
+        open_about_btn.clicked.connect(self.open_about_dialog)
+        btn_row.addWidget(open_about_btn)
+
+        open_docs_btn = QPushButton("Open Complete User Documentation")
+        open_docs_btn.setObjectName("PrimaryButton")
+        open_docs_btn.setMinimumHeight(36)
+        open_docs_btn.clicked.connect(self._open_full_docs_direct)
+        btn_row.addWidget(open_docs_btn)
+
+        btn_row.addStretch()
+        about_card.body_layout.addLayout(btn_row)
+        layout.addWidget(about_card)
+        layout.addStretch()
+        return page
+
+    # ------------------------------------------------------------------
+    # Navigation & Theme Synchronization
+    # ------------------------------------------------------------------
+
+    def _on_nav_page_selected(self, page_id: str) -> None:
+        mapping = {
+            "generator": (0, "Sequence Generator"),
+            "database": (1, "Database & Storage"),
+            "notes": (2, "Workspace Notes"),
+            "performance": (3, "Compute & Threading"),
+            "about": (4, "About & Documentation"),
+        }
+        idx, label = mapping.get(page_id, (0, "Sequence Generator"))
+        self.workspace_stack.setCurrentIndex(idx)
+        self.header_bar.set_view_title(label)
+
+        if page_id == "database":
+            self._refresh_embedded_database_page()
+        elif page_id == "notes":
+            self._load_embedded_notes()
+        elif page_id == "performance":
+            self.perf_tile_active.set_value(str(self.cpu_cores))
+            self.perf_tile_auto.set_value(str(self.auto_cycles_completed))
+
+    def _sync_theme_controls(self, theme_mode: str) -> None:
+        index_map = {"light": 0, "dark": 1, "system": 2}
+        target_idx = index_map.get(theme_mode, 1)
+        self.theme_combo.blockSignals(True)
+        self.theme_combo.setCurrentIndex(target_idx)
+        self.theme_combo.blockSignals(False)
+
+    def _set_theme(self, theme_mode: str, persist: bool = True):
         self.current_theme = theme_mode
+        if persist:
+            self.db_manager.set_setting("theme_mode", theme_mode)
         qss = get_stylesheet(theme_mode)
-        QApplication.instance().setStyleSheet(qss)
+        app = QApplication.instance()
+        if app is not None:
+            app.setStyleSheet(qss)
+        apply_windows_titlebar_theme(self, theme_mode)
+        self.nav_rail.apply_theme(theme_mode)
+        self.header_bar.apply_theme(theme_mode, self.sound_enabled)
+        self._apply_button_icons(theme_mode)
+
+    def _apply_button_icons(self, theme_mode: str) -> None:
+        p = get_palette(theme_mode)
+        self.generate_btn.setIcon(render_svg_icon("spark", color="#FFFFFF", size=16))
+        self.save_btn.setIcon(render_svg_icon("save", color="#FFFFFF", size=16))
+        self.copy_btn.setIcon(render_svg_icon("copy", color=p["text_primary"], size=15))
+        self.export_txt_btn.setIcon(render_svg_icon("export", color=p["text_primary"], size=15))
+        self.export_csv_btn.setIcon(render_svg_icon("export", color=p["text_primary"], size=15))
+        self.backup_btn.setIcon(render_svg_icon("save", color=p["text_primary"], size=15))
+        self.import_btn.setIcon(render_svg_icon("upload", color=p["text_primary"], size=15))
 
     def _on_theme_changed(self, index: int):
-        theme_mode = self.theme_combo.itemData(index) or "light"
+        theme_mode = self.theme_combo.itemData(index) or "dark"
         self._set_theme(theme_mode)
+
+    def toggle_dark_light_theme(self):
+        """
+        Toggle directly between Dark Mode (primary) and Light Mode from the header bar pill.
+        """
+        resolved_mode = get_palette(self.current_theme)["mode"]
+        next_idx = 0 if resolved_mode == "dark" else 1
+        self.theme_combo.setCurrentIndex(next_idx)
+
+    # ------------------------------------------------------------------
+    # Audio & Mantra Persistence
+    # ------------------------------------------------------------------
 
     def _update_sound_btn_text(self):
         if self.sound_enabled:
-            self.sound_btn.setText("🔊 Sound: On")
+            self.sound_btn.setText("Sound: On")
         else:
-            self.sound_btn.setText("🔇 Sound: Off")
+            self.sound_btn.setText("Sound: Off")
 
     def toggle_sound(self):
         """
@@ -451,6 +801,7 @@ class MainWindow(QMainWindow):
         self.sound_enabled = not self.sound_enabled
         self.db_manager.set_setting("save_sound_enabled", "1" if self.sound_enabled else "0")
         self._update_sound_btn_text()
+        self.header_bar.apply_theme(self.current_theme, self.sound_enabled)
         if self.sound_enabled:
             self.play_save_completion_sound(force=True)
 
@@ -542,6 +893,10 @@ class MainWindow(QMainWindow):
         if self.table_view.hasFocus():
             self.copy_rows()
 
+    # ------------------------------------------------------------------
+    # Sequence Generation & Database Saving (Background Workers)
+    # ------------------------------------------------------------------
+
     def generate_series(self):
         """
         Validate inputs and launch background sequence generation.
@@ -550,7 +905,7 @@ class MainWindow(QMainWindow):
         count = self.count_input.value()
 
         try:
-            prefix, suffix = split_start_code(start_val)
+            split_start_code(start_val)
         except ValueError as exc:
             QMessageBox.critical(self, "Invalid Starting Value", str(exc))
             self.start_input.setFocus()
@@ -565,15 +920,14 @@ class MainWindow(QMainWindow):
             self.count_input.setFocus()
             return
 
-        # Prepare UI for generation
         self.generate_btn.setEnabled(False)
         self.save_btn.setEnabled(False)
         self.results_badge.setText("Generating...")
+        self.header_bar.header_state_badge.setText("Generating...")
         self.progress_bar.setVisible(True)
         self.progress_bar.setRange(0, count)
         self.progress_bar.setValue(0)
 
-        # Launch background worker
         self.generation_worker = GenerationWorker(start_val, count, num_cores=self.cpu_cores, parent=self)
         self.generation_worker.progress.connect(self._on_generation_progress)
         self.generation_worker.finished.connect(self._on_generation_finished)
@@ -593,7 +947,6 @@ class MainWindow(QMainWindow):
         total_count = self.table_model.totalRowCount()
         displayed_count = self.table_model.rowCount()
 
-        first_seq = self.table_model.get_first_sequence() or ""
         last_seq = self.table_model.get_last_sequence() or ""
         start_code = self.table_model.get_starting_code() or ""
 
@@ -605,15 +958,17 @@ class MainWindow(QMainWindow):
             self.status_count.setText(f"Entries: {total_count:,} (Descending)")
             self.results_badge.setText(f"{total_count:,} entries (Descending)")
 
+        self.header_bar.header_state_badge.setText(f"{total_count:,} Entries")
+        self.tile_entries.set_value(f"{total_count:,}")
+        self.tile_latest.set_value(last_seq or "None")
+
         self.status_start.setText(f"Start: {start_code}")
         self.status_last.setText(f"Last: {last_seq}")
         self.status_saved.setText("Save Status: Not saved")
 
-        # Scroll to top of the displayed latest items
         if displayed_count > 0:
             self.table_view.scrollTo(self.table_model.index(0, 0))
 
-        # Auto Mode Step 3: Trigger Save Generated Entries to Database
         if self.is_auto_running:
             self.results_badge.setText(f"Auto Cycle #{self.auto_cycles_completed + 1}: Saving to DB...")
             QTimer.singleShot(60, self.save_to_database)
@@ -625,12 +980,12 @@ class MainWindow(QMainWindow):
         self.save_btn.setEnabled(True)
         self.progress_bar.setVisible(False)
         self.results_badge.setText("Error")
+        self.header_bar.header_state_badge.setText("Error")
         QMessageBox.critical(self, "Generation Failed", f"Could not generate series:\n{err_msg}")
 
     def save_to_database(self):
         """
-        Verify that a series has been generated and save the complete batch to SQLite.
-        Includes duplicate detection, mantra text association, and background transaction.
+        Verify a generated series exists and persist the batch in a background QThread.
         """
         total_count = self.table_model.totalRowCount()
         if total_count == 0:
@@ -644,7 +999,6 @@ class MainWindow(QMainWindow):
         last_sequence = self.table_model.get_last_sequence()
         mantra_text = self.mantra_input.text().strip()
 
-        # Check if already saved in this session
         if self.current_batch_saved_id is not None:
             confirm = QMessageBox.question(
                 self,
@@ -657,7 +1011,6 @@ class MainWindow(QMainWindow):
             if confirm != QMessageBox.StandardButton.Yes:
                 return
 
-        # Check if matching batch exists in database
         existing_id = self.db_manager.find_matching_batch(
             starting_code, total_count, first_sequence, last_sequence, mantra_text
         )
@@ -673,15 +1026,14 @@ class MainWindow(QMainWindow):
             if confirm != QMessageBox.StandardButton.Yes:
                 return
 
-        # Prepare saving
         self.save_btn.setEnabled(False)
         self.generate_btn.setEnabled(False)
         self.progress_bar.setVisible(True)
         self.progress_bar.setRange(0, total_count)
         self.progress_bar.setValue(0)
         self.results_badge.setText("Saving to database...")
+        self.header_bar.header_state_badge.setText("Saving...")
 
-        # Worker
         entries_generator = self.table_model.iter_entries()
         self.save_worker = DatabaseSaveWorker(
             db_manager=self.db_manager,
@@ -711,11 +1063,12 @@ class MainWindow(QMainWindow):
         self.current_batch_saved_id = batch_id
         self.status_saved.setText(f"Save Status: Saved (Batch #{batch_id})")
         self.results_badge.setText(f"Saved #{batch_id}")
+        self.header_bar.header_state_badge.setText(f"Saved #{batch_id}")
         self.play_save_completion_sound()
 
-        # If Auto Mode is active, advance to next cycle without blocking dialog
         if self.is_auto_running:
             self.auto_cycles_completed += 1
+            self.perf_tile_auto.set_value(str(self.auto_cycles_completed))
             self.results_badge.setText(f"Auto Cycle #{self.auto_cycles_completed} Saved (#{batch_id})")
             self.status_bar.showMessage(
                 f"Auto Mode: Completed Cycle #{self.auto_cycles_completed} (Saved Batch #{batch_id}). Continuing loop...",
@@ -742,23 +1095,19 @@ class MainWindow(QMainWindow):
         self.generate_btn.setEnabled(True)
         self.progress_bar.setVisible(False)
         self.results_badge.setText("Save failed")
+        self.header_bar.header_state_badge.setText("Save failed")
         QMessageBox.critical(
             self, "Save Failed", f"Database transaction failed and was rolled back:\n{err_msg}"
         )
 
     def autofill_start_with_latest_sequence(self, silent: bool = False) -> bool:
         """
-        Auto-fills the Starting Value input with the latest sequence entry from
-        the currently displayed series or the most recent saved database batch.
-        Returns True if a code was found and filled, False otherwise.
+        Auto-fill Starting Value with the latest sequence entry from current series or DB.
         """
         latest_code: Optional[str] = None
-
-        # 1. Check if a series is currently loaded in table
         if self.table_model.totalRowCount() > 0:
             latest_code = self.table_model.get_last_sequence()
 
-        # 2. If table is empty, check the database for the most recent batch
         if not latest_code:
             latest_batch = self.db_manager.get_latest_batch()
             if latest_batch:
@@ -773,55 +1122,58 @@ class MainWindow(QMainWindow):
             )
             self.results_badge.setText(f"Start: {latest_code}")
             return True
-        else:
-            if not silent:
-                QMessageBox.information(
-                    self,
-                    "No Sequence Available",
-                    "No sequence entries are currently available to auto-fill.\n\n"
-                    "Please generate a series or save a batch to the database first.",
-                )
-            return False
+
+        if not silent:
+            QMessageBox.information(
+                self,
+                "No Sequence Available",
+                "No sequence entries are currently available to auto-fill.\n\n"
+                "Please generate a series or save a batch to the database first.",
+            )
+        return False
+
+    # ------------------------------------------------------------------
+    # CPU Cores, Auto Mode & Embedded Compute Page Sync
+    # ------------------------------------------------------------------
 
     def _update_cpu_cores_btn_text(self):
-        """
-        Update the CPU Cores button label to reflect active hardware core allocation.
-        """
         if self.cpu_cores == self.max_system_cores:
-            self.cpu_cores_btn.setText(f"⚡ CPU Cores: Max ({self.cpu_cores})")
+            self.cpu_cores_btn.setText(f"CPU Cores: Max ({self.cpu_cores})")
         else:
-            self.cpu_cores_btn.setText(f"⚡ CPU Cores: {self.cpu_cores}/{self.max_system_cores}")
+            self.cpu_cores_btn.setText(f"CPU Cores: {self.cpu_cores}/{self.max_system_cores}")
+
+    def _apply_core_allocation(self, cores: int):
+        cores = max(1, min(int(cores), self.max_system_cores))
+        self.cpu_cores = cores
+        self.db_manager.set_setting("cpu_cores", str(cores))
+        self._update_cpu_cores_btn_text()
+        self.perf_tile_active.set_value(str(cores))
+        self.perf_slider.blockSignals(True)
+        self.perf_slider.setValue(cores)
+        self.perf_slider.blockSignals(False)
+        self.perf_cores_spin.blockSignals(True)
+        self.perf_cores_spin.setValue(cores)
+        self.perf_cores_spin.blockSignals(False)
+
+    def _on_perf_cores_slider_changed(self, value: int):
+        self._apply_core_allocation(value)
 
     def open_cpu_cores_dialog(self):
-        """
-        Open CPU Cores & Threads configuration dialog to let user choose core allocation.
-        """
         dialog = CpuCoresDialog(self.db_manager, current_cores=self.cpu_cores, parent=self)
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            self.cpu_cores = dialog.selected_cores
-            self._update_cpu_cores_btn_text()
+            self._apply_core_allocation(dialog.selected_cores)
             self.status_bar.showMessage(
                 f"CPU configuration updated: Dedicated {self.cpu_cores} core(s) for sequence generation.",
                 4000,
             )
 
     def toggle_auto(self):
-        """
-        Toggle Auto continuous generation & save loop.
-        """
         if self.is_auto_running:
             self.stop_auto()
         else:
             self.start_auto()
 
     def start_auto(self):
-        """
-        Start the continuous 3-step automation loop:
-        1: Clicks "Use Latest Sequence as Start"
-        2: Clicks "Generate Series"
-        3: Clicks "Save Generated Entries to Database"
-        Repeats continuously until stopped.
-        """
         start_val = self.start_input.text().strip()
         if not start_val:
             has_latest = self.autofill_start_with_latest_sequence(silent=True)
@@ -837,10 +1189,11 @@ class MainWindow(QMainWindow):
         self.is_auto_running = True
         self.auto_cycles_completed = 0
         self.auto_btn.setText("⏹ Stop Auto")
-        self.auto_btn.setStyleSheet(
-            "background-color: #dc2626; color: white; font-weight: bold; border-radius: 6px; padding: 7px 14px;"
-        )
+        self.auto_btn.setObjectName("DangerButton")
+        self.auto_btn.style().unpolish(self.auto_btn)
+        self.auto_btn.style().polish(self.auto_btn)
         self.results_badge.setText("Auto Mode: Active")
+        self.header_bar.header_state_badge.setText("Auto Loop Active")
         self.status_bar.showMessage(
             "Auto Mode started: Executing continuous 3-step loop (Use Latest -> Generate -> Save)...",
             4000,
@@ -848,28 +1201,22 @@ class MainWindow(QMainWindow):
         self._auto_loop_step()
 
     def stop_auto(self):
-        """
-        Stop the continuous automation loop.
-        """
         self.is_auto_running = False
         self.auto_btn.setText("▶ Auto")
-        self.auto_btn.setStyleSheet("")
+        self.auto_btn.setObjectName("")
+        self.auto_btn.style().unpolish(self.auto_btn)
+        self.auto_btn.style().polish(self.auto_btn)
         self.results_badge.setText(f"Auto stopped ({self.auto_cycles_completed} cycles)")
+        self.header_bar.header_state_badge.setText("Ready")
         self.status_bar.showMessage(
             f"Auto Mode stopped. Completed {self.auto_cycles_completed} continuous generation cycle(s).",
             5000,
         )
 
     def _auto_loop_step(self):
-        """
-        Execute one cycle of the 3-step automation:
-        Step 1: Autofill Starting Value with latest sequence.
-        Step 2: Generate Series (which triggers Step 3 on completion).
-        """
         if not self.is_auto_running:
             return
 
-        # Step 1: Autofill Starting Value with latest sequence if a prior series exists
         if self.table_model.totalRowCount() > 0 or self.current_batch_saved_id is not None:
             self.autofill_start_with_latest_sequence(silent=True)
 
@@ -881,13 +1228,13 @@ class MainWindow(QMainWindow):
             )
             return
 
-        # Step 2: Trigger Generate Series
         self.generate_series()
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        apply_windows_titlebar_theme(self, self.current_theme)
+
     def closeEvent(self, event):
-        """
-        Clean up background worker threads and stop Auto loop on application close.
-        """
         if self.is_auto_running:
             self.stop_auto()
         if self.generation_worker and self.generation_worker.isRunning():
@@ -895,12 +1242,18 @@ class MainWindow(QMainWindow):
             self.generation_worker.wait(1000)
         if self.save_worker and self.save_worker.isRunning():
             self.save_worker.wait(2000)
+        if self.export_worker and self.export_worker.isRunning():
+            self.export_worker.cancel()
+            self.export_worker.wait(1500)
+        if self.db_stats_worker and self.db_stats_worker.isRunning():
+            self.db_stats_worker.wait(1000)
         super().closeEvent(event)
 
+    # ------------------------------------------------------------------
+    # Database Operations & Embedded DB/Notes Views
+    # ------------------------------------------------------------------
+
     def load_batch_by_id(self, batch_id: int) -> bool:
-        """
-        Load a specific batch from the active database or any archived chunk into the main table.
-        """
         try:
             target_mgr = self.db_manager
             batch = target_mgr.get_batch_by_id(batch_id)
@@ -933,11 +1286,14 @@ class MainWindow(QMainWindow):
             self.current_batch_saved_id = batch_id
             total_entries = batch["requested_entries"]
 
+            self.tile_entries.set_value(f"{total_entries:,}")
+            self.tile_latest.set_value(batch["last_sequence"])
             self.status_count.setText(f"Entries: {total_entries:,}")
             self.status_start.setText(f"Start: {batch['starting_code']}")
             self.status_last.setText(f"Last: {batch['last_sequence']}")
             self.status_saved.setText(f"Save Status: Saved (Batch #{batch_id})")
             self.results_badge.setText(f"Loaded Batch #{batch_id}")
+            self.header_bar.header_state_badge.setText(f"Loaded #{batch_id}")
 
             self._update_preview()
             return True
@@ -948,11 +1304,6 @@ class MainWindow(QMainWindow):
             return False
 
     def _load_existing_database_state(self) -> bool:
-        """
-        Check if saved generation batches exist in the database.
-        If found, automatically load the most recent batch and populate the spreadsheet table,
-        inputs, and status indicators so entries are visible immediately upon reopening the app.
-        """
         try:
             latest_batch = self.db_manager.get_latest_batch()
             if not latest_batch:
@@ -961,18 +1312,64 @@ class MainWindow(QMainWindow):
         except Exception:
             return False
 
+    def _refresh_embedded_database_page(self) -> None:
+        if self.db_stats_worker and self.db_stats_worker.isRunning():
+            return
+        self.db_page_badge.setText("Loading...")
+        self.db_stats_worker = DatabaseStatsWorker(self.db_manager, limit=12, parent=self)
+        self.db_stats_worker.finished.connect(self._on_embedded_db_stats_ready)
+        self.db_stats_worker.error.connect(lambda err: self.db_page_badge.setText(f"Error: {err}"))
+        self.db_stats_worker.start()
+
+    def _on_embedded_db_stats_ready(self, payload: Dict[str, Any]) -> None:
+        stats = payload.get("stats", {})
+        recent = payload.get("recent_batches", [])
+        self.db_tile_active_size.set_value(_fmt_size(stats.get("active_size_bytes", 0)))
+        self.db_tile_active_batches.set_value(f"{stats.get('active_batches', 0):,}")
+        self.db_tile_chunks.set_value(f"{stats.get('chunk_count', 0):,}")
+        self.db_tile_total_entries.set_value(f"{stats.get('active_entries', 0):,}")
+        self._embedded_db_model.set_batches(recent)
+        self.db_page_badge.setText(f"{len(recent)} recent shown")
+
+    def _on_embedded_batch_double_clicked(self, index: QModelIndex) -> None:
+        batch = self._embedded_db_model.get_batch_at(index.row())
+        if batch and self.load_batch_by_id(batch["id"]):
+            self.nav_rail.select_item("generator")
+
+    def _open_chunks_dialog_from_page(self) -> None:
+        dlg = DbChunksDialog(self.db_manager, parent=self)
+        dlg.exec()
+        self._refresh_embedded_database_page()
+
+    def _load_embedded_notes(self) -> None:
+        saved = self.db_manager.get_notes()
+        self.embedded_notes_editor.blockSignals(True)
+        self.embedded_notes_editor.setPlainText(saved)
+        self.embedded_notes_editor.blockSignals(False)
+        self.notes_page_badge.setText("Saved")
+        self._update_embedded_notes_stats()
+
+    def _on_embedded_notes_changed(self) -> None:
+        self.notes_page_badge.setText("Unsaved Changes")
+        self._update_embedded_notes_stats()
+
+    def _update_embedded_notes_stats(self) -> None:
+        txt = self.embedded_notes_editor.toPlainText()
+        words = len(txt.split()) if txt.strip() else 0
+        self.embedded_notes_stats.setText(f"{len(txt):,} characters | {words:,} words")
+
+    def _save_embedded_notes(self) -> None:
+        txt = self.embedded_notes_editor.toPlainText()
+        self.db_manager.save_notes(txt)
+        self.notes_page_badge.setText("Saved to DB")
+        self.status_bar.showMessage("Workspace notes saved to SQLite database.", 3000)
+
     def open_database_viewer(self):
-        """
-        Open the dedicated database viewer window.
-        """
         db_win = DatabaseWindow(self.db_manager, parent=self)
         db_win.batch_loaded.connect(self.load_batch_by_id)
         db_win.exec()
 
     def backup_database(self):
-        """
-        Create a full database backup at a user-specified destination.
-        """
         default_name = f"series_database_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.sqlite3"
         file_path, _ = QFileDialog.getSaveFileName(
             self,
@@ -1000,9 +1397,6 @@ class MainWindow(QMainWindow):
             )
 
     def import_database(self):
-        """
-        Import or restore database batches from a user-specified file.
-        """
         file_path, _ = QFileDialog.getOpenFileName(
             self,
             "Select Database File to Import",
@@ -1021,11 +1415,9 @@ class MainWindow(QMainWindow):
 
         dialog = ImportDatabaseDialog(self.db_manager, file_path, info, parent=self)
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            # If restore was performed, refresh persistent settings such as Mantra
             saved_mantra = self.db_manager.get_setting("mantra_text", default="")
             self.mantra_input.setText(saved_mantra)
             self.status_db_path.setText(f"DB: Imported {os.path.basename(file_path)}")
-            # If a series is currently generated, check matching batch id
             if self.table_model.totalRowCount() > 0:
                 first_seq = self.table_model.get_first_sequence() or ""
                 last_seq = self.table_model.get_last_sequence() or ""
@@ -1039,28 +1431,22 @@ class MainWindow(QMainWindow):
                     self.status_saved.setText(f"Save Status: Saved (Batch #{matching_id})")
 
     def open_about_dialog(self):
-        """
-        Open the About dialog with App Details, Developer credit (Chotu TPP),
-        How-to-Use overview, and Complete Documentation link.
-        """
         dialog = AboutDialog(parent=self)
         dialog.exec()
 
+    def _open_full_docs_direct(self):
+        doc_dlg = DocumentationDialog(parent=self)
+        doc_dlg.exec()
+
     def open_notes_window(self):
-        """
-        Open the persistent Notes notepad window.
-        """
         if self.notes_window is None:
             self.notes_window = NotesWindow(self.db_manager, parent=self)
+            self.notes_window.notes_saved.connect(lambda _txt: self._load_embedded_notes())
         self.notes_window.show()
         self.notes_window.raise_()
         self.notes_window.activateWindow()
 
     def clear_all(self):
-        """
-        Clear input fields and results table.
-        Restores persistent mantra text from database settings.
-        """
         saved_mantra = self.db_manager.get_setting("mantra_text", default="")
         self.mantra_input.setText(saved_mantra)
         self.start_input.clear()
@@ -1068,18 +1454,22 @@ class MainWindow(QMainWindow):
         self.table_model.clear()
         self.current_batch_saved_id = None
 
+        self.tile_entries.set_value("0")
+        self.tile_latest.set_value("None")
         self.status_count.setText("Entries: 0")
         self.status_start.setText("Start: None")
         self.status_last.setText("Last: None")
         self.status_saved.setText("Save Status: Not saved")
         self.results_badge.setText("Cleared")
+        self.header_bar.header_state_badge.setText("Ready")
         self._update_preview()
         self.start_input.setFocus()
 
+    # ------------------------------------------------------------------
+    # Clipboard & Non-Blocking Full Exports
+    # ------------------------------------------------------------------
+
     def copy_rows(self):
-        """
-        Copy selected rows (or all currently displayed latest rows) separated by tabs.
-        """
         total = self.table_model.totalRowCount()
         if total == 0:
             QMessageBox.information(self, "Nothing to Copy", "Generate a series first.")
@@ -1098,10 +1488,53 @@ class MainWindow(QMainWindow):
             self, "Copied to Clipboard", f"Successfully copied {copied_rows:,} row(s) (tab-separated)."
         )
 
+    def _start_background_export(self, file_path: str, fmt: str) -> None:
+        total = self.table_model.totalRowCount()
+        start_val = self.table_model.get_starting_code() or "series"
+        mantra = self.mantra_input.text().strip()
+
+        self.export_txt_btn.setEnabled(False)
+        self.export_csv_btn.setEnabled(False)
+        self.progress_bar.setVisible(True)
+        self.progress_bar.setRange(0, max(1, total))
+        self.progress_bar.setValue(0)
+        self.results_badge.setText(f"Exporting {fmt.upper()}...")
+
+        self.export_worker = SeriesExportWorker(
+            entries_iter=self.table_model.iter_entries(),
+            total=total,
+            start_val=start_val,
+            mantra=mantra,
+            file_path=file_path,
+            fmt=fmt,
+            parent=self,
+        )
+        self.export_worker.progress.connect(
+            lambda cur, tot: self.progress_bar.setValue(cur)
+        )
+        self.export_worker.finished.connect(self._on_export_finished)
+        self.export_worker.error.connect(self._on_export_error)
+        self.export_worker.start()
+
+    def _on_export_finished(self, written: int, file_path: str, fmt: str) -> None:
+        self.export_txt_btn.setEnabled(True)
+        self.export_csv_btn.setEnabled(True)
+        self.progress_bar.setVisible(False)
+        self.results_badge.setText(f"Exported {written:,} rows")
+        QMessageBox.information(
+            self,
+            "Export Succeeded",
+            f"{fmt.upper()} file successfully saved ({written:,} entries):\n{file_path}",
+        )
+
+    def _on_export_error(self, err_msg: str) -> None:
+        self.export_txt_btn.setEnabled(True)
+        self.export_csv_btn.setEnabled(True)
+        self.progress_bar.setVisible(False)
+        self.results_badge.setText("Export failed")
+        QMessageBox.critical(self, "Export Failed", f"Could not export file:\n{err_msg}")
+
     def export_txt(self):
-        """
-        Export the complete two-column series to a UTF-8 TXT file.
-        """
         total = self.table_model.totalRowCount()
         if total == 0:
             QMessageBox.information(self, "Nothing to Export", "Generate a series first.")
@@ -1114,30 +1547,9 @@ class MainWindow(QMainWindow):
         )
         if not file_path:
             return
-
-        mantra = self.mantra_input.text().strip()
-        try:
-            with open(file_path, "w", encoding="utf-8") as f:
-                f.write(f"AlphaNumeric Pattern Series - Starting Value: {start_val}\n")
-                if mantra:
-                    f.write(f"Mantra or Doc Text: {mantra}\n")
-                f.write(f"Total Generated Entries: {total:,}\n")
-                f.write("Sequence\tFormatted Expression\n")
-                f.write("=" * 100 + "\n")
-                for entry_num, seq, expr in self.table_model.iter_entries():
-                    f.write(f"{seq}\t{expr}\n")
-
-            QMessageBox.information(
-                self, "Export Succeeded", f"TXT file successfully saved ({total:,} entries):\n{file_path}"
-            )
-        except Exception as exc:
-            QMessageBox.critical(self, "Export Failed", f"Could not write file:\n{exc}")
+        self._start_background_export(file_path, fmt="txt")
 
     def export_csv(self):
-        """
-        Export the complete series to a UTF-8 CSV file with exact headers:
-        `Sequence, Formatted Expression`
-        """
         total = self.table_model.totalRowCount()
         if total == 0:
             QMessageBox.information(self, "Nothing to Export", "Generate a series first.")
@@ -1150,16 +1562,4 @@ class MainWindow(QMainWindow):
         )
         if not file_path:
             return
-
-        try:
-            with open(file_path, "w", encoding="utf-8-sig", newline="") as f:
-                writer = csv.writer(f)
-                writer.writerow(["Sequence", "Formatted Expression"])
-                for entry_num, seq, expr in self.table_model.iter_entries():
-                    writer.writerow([seq, expr])
-
-            QMessageBox.information(
-                self, "Export Succeeded", f"CSV file successfully saved ({total:,} entries):\n{file_path}"
-            )
-        except Exception as exc:
-            QMessageBox.critical(self, "Export Failed", f"Could not write CSV:\n{exc}")
+        self._start_background_export(file_path, fmt="csv")

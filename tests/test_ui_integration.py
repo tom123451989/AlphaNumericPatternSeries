@@ -16,10 +16,20 @@ from ui.database_window import DatabaseWindow
 
 @pytest.fixture(scope="session")
 def qapp():
+    import gc
+    from PySide6.QtCore import QEvent
+
     app = QApplication.instance()
     if not app:
         app = QApplication([])
     yield app
+    for widget in list(app.topLevelWidgets()):
+        widget.close()
+        widget.deleteLater()
+    QCoreApplication.sendPostedEvents(None, int(QEvent.Type.DeferredDelete))
+    app.processEvents()
+    app.setStyleSheet("")
+    gc.collect()
 
 
 @pytest.fixture(autouse=True)
@@ -704,5 +714,103 @@ def test_save_completion_sound_and_toggle(qapp, tmp_path, monkeypatch):
     window.toggle_sound()
     assert window.sound_enabled is True
     assert len(played_calls) == 2
+
+    window.close()
+
+
+def test_windows11_fluent_shell_dark_primary_light_toggle_and_nav_rail(qapp, tmp_path):
+    """
+    Verify Dark mode is primary by default, Light mode toggle switches and persists,
+    and collapsible NavigationRail + workspace stack switch cleanly with async DB stats.
+    """
+    db_path = str(tmp_path / "fluent_shell_test.sqlite3")
+    db_mgr = DatabaseManager(db_path=db_path)
+    window = MainWindow(db_manager=db_mgr)
+
+    # Dark mode primary by default
+    assert window.current_theme == "dark"
+    assert window.theme_combo.currentData() == "dark"
+    assert "Light Mode" in window.theme_toggle_btn.text()
+
+    # Toggle to Light mode cleanly and verify SQLite persistence
+    window.toggle_dark_light_theme()
+    assert window.current_theme == "light"
+    assert db_mgr.get_setting("theme_mode") == "light"
+    assert "Dark Mode" in window.theme_toggle_btn.text()
+
+    # Reopen window and verify persisted Light theme, then toggle back to Dark
+    window_reopened = MainWindow(db_manager=db_mgr)
+    assert window_reopened.current_theme == "light"
+    window_reopened.toggle_dark_light_theme()
+    assert window_reopened.current_theme == "dark"
+    window_reopened.close()
+
+    # Collapsible Navigation Rail (224px <-> 64px)
+    assert window.nav_rail.is_collapsed is False
+    assert window.nav_rail.width() == window.nav_rail.EXPANDED_WIDTH
+    window.nav_rail.set_collapsed(True, animate=False)
+    assert window.nav_rail.is_collapsed is True
+    assert window.nav_rail.width() == window.nav_rail.COLLAPSED_WIDTH
+
+    # Navigate across all modular workspace pages
+    window.nav_rail.select_item("database")
+    assert window.workspace_stack.currentIndex() == 1
+    if window.db_stats_worker:
+        wait_for_worker(window.db_stats_worker)
+    assert window.db_tile_active_batches.value_lbl.text() == "0"
+
+    window.nav_rail.select_item("notes")
+    assert window.workspace_stack.currentIndex() == 2
+
+    window.nav_rail.select_item("performance")
+    assert window.workspace_stack.currentIndex() == 3
+
+    window.nav_rail.select_item("about")
+    assert window.workspace_stack.currentIndex() == 4
+
+    window.nav_rail.select_item("generator")
+    assert window.workspace_stack.currentIndex() == 0
+    window.close()
+
+
+def test_background_series_export_worker(qapp, tmp_path, monkeypatch):
+    """
+    Verify non-blocking SeriesExportWorker exports TXT and CSV cleanly off the GUI thread.
+    """
+    from PySide6.QtWidgets import QFileDialog
+
+    db_path = str(tmp_path / "async_export_test.sqlite3")
+    db_mgr = DatabaseManager(db_path=db_path)
+    window = MainWindow(db_manager=db_mgr)
+
+    window.start_input.setText("EXP1A")
+    window.count_input.setValue(4)
+    window.generate_series()
+    if window.generation_worker:
+        wait_for_worker(window.generation_worker)
+
+    txt_out = str(tmp_path / "export_out.txt")
+    monkeypatch.setattr(
+        QFileDialog, "getSaveFileName", lambda *args, **kwargs: (txt_out, "Text Files (*.txt)")
+    )
+    window.export_txt()
+    if window.export_worker:
+        wait_for_worker(window.export_worker)
+    with open(txt_out, "r", encoding="utf-8") as f:
+        txt_content = f.read()
+    assert "EXP1B" in txt_content
+    assert "EXP1E" in txt_content
+
+    csv_out = str(tmp_path / "export_out.csv")
+    monkeypatch.setattr(
+        QFileDialog, "getSaveFileName", lambda *args, **kwargs: (csv_out, "CSV Files (*.csv)")
+    )
+    window.export_csv()
+    if window.export_worker:
+        wait_for_worker(window.export_worker)
+    with open(csv_out, "r", encoding="utf-8-sig") as f:
+        csv_content = f.read()
+    assert "Sequence,Formatted Expression" in csv_content
+    assert "EXP1E" in csv_content
 
     window.close()

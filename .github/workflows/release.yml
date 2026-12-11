@@ -126,7 +126,7 @@ jobs:
           chmod +x "$DEB_DIR/opt/$PKG_NAME/AlphaNumericPatternSeries"
 
           mkdir -p "$DEB_DIR/opt/$PKG_NAME/source" "$DEB_DIR/opt/$PKG_NAME/scripts"
-          cp main.py alphanumeric_pattern_series_generator.py requirements.txt README.md "$DEB_DIR/opt/$PKG_NAME/source/"
+          cp main.py alphanumeric_pattern_series_generator.py requirements.txt README.md DESIGN.md "$DEB_DIR/opt/$PKG_NAME/source/"
           cp -r core database ui tests assets scripts "$DEB_DIR/opt/$PKG_NAME/source/"
           cp scripts/install_ubuntu.sh "$DEB_DIR/opt/$PKG_NAME/scripts/"
           chmod 0755 "$DEB_DIR/opt/$PKG_NAME/scripts/install_ubuntu.sh"
@@ -234,7 +234,7 @@ jobs:
           mkdir -p dmg_staging dmg_staging/source
           cp -R "dist/AlphaNumericPatternSeries.app" dmg_staging/
           ln -s /Applications dmg_staging/Applications
-          cp main.py alphanumeric_pattern_series_generator.py requirements.txt README.md dmg_staging/source/
+          cp main.py alphanumeric_pattern_series_generator.py requirements.txt README.md DESIGN.md dmg_staging/source/
           cp -R core database ui tests assets scripts dmg_staging/source/
           cp scripts/install_macos.command "dmg_staging/Install Python & Source Dependencies.command"
           chmod +x "dmg_staging/Install Python & Source Dependencies.command"
