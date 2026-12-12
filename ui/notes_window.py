@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 )
 
 from database.database_manager import DatabaseManager
+from ui.styles import apply_windows_titlebar_theme, detect_active_theme_mode
 
 
 class NotesWindow(QDialog):
@@ -55,6 +56,10 @@ class NotesWindow(QDialog):
 
         self._init_ui()
         self._load_saved_notes()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        apply_windows_titlebar_theme(self, detect_active_theme_mode(self))
 
     def _init_ui(self):
         main_layout = QVBoxLayout(self)

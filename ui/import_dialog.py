@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from database.database_manager import DatabaseManager
+from ui.styles import apply_windows_titlebar_theme, detect_active_theme_mode
 
 
 class ImportDatabaseDialog(QDialog):
@@ -46,6 +47,10 @@ class ImportDatabaseDialog(QDialog):
         self.resize(580, 420)
         self.setMinimumWidth(500)
         self._init_ui()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        apply_windows_titlebar_theme(self, detect_active_theme_mode(self))
 
     def _init_ui(self):
         layout = QVBoxLayout(self)

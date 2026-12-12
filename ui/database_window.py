@@ -36,7 +36,9 @@ from database.database_manager import DatabaseManager
 from ui.table_models import BatchSummaryTableModel
 from ui.batch_detail_window import BatchDetailWindow
 from ui.db_chunks_dialog import DbChunksDialog, _fmt_size
+from ui.fluent_widgets import StatusBadge
 from ui.import_dialog import ImportDatabaseDialog
+from ui.styles import apply_windows_titlebar_theme, detect_active_theme_mode
 from ui.workers import BatchExportWorker
 
 
@@ -72,6 +74,10 @@ class DatabaseWindow(QDialog):
         self.table_model = BatchSummaryTableModel(self)
         self._init_ui()
         self.refresh_batches()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        apply_windows_titlebar_theme(self, detect_active_theme_mode(self))
 
     def _init_ui(self):
         main_layout = QVBoxLayout(self)
@@ -115,8 +121,7 @@ class DatabaseWindow(QDialog):
         self.import_btn.clicked.connect(self._import_database)
         header_layout.addWidget(self.import_btn)
 
-        self.batch_count_badge = QLabel("0 batches")
-        self.batch_count_badge.setObjectName("BadgeLabel")
+        self.batch_count_badge = StatusBadge("0 batches")
         header_layout.addWidget(self.batch_count_badge)
 
         main_layout.addWidget(header_card)

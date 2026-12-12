@@ -23,9 +23,8 @@ from PySide6.QtWidgets import (
 )
 
 
-APP_NAME = "AlphaNumeric Pattern Series Generator"
-APP_VERSION = "1.0.0"
-APP_DEVELOPER = "Chotu TPP"
+from core.version import APP_DEVELOPER, APP_NAME, APP_VERSION, GITHUB_URL
+from ui.styles import apply_windows_titlebar_theme, detect_active_theme_mode, get_palette
 
 
 def resolve_asset_file(filename: str) -> str:
@@ -58,15 +57,40 @@ class DocumentationDialog(QDialog):
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(12)
 
+        theme_mode = detect_active_theme_mode(self)
+        palette = get_palette(theme_mode)
+
         self.browser = QTextBrowser()
         self.browser.setOpenExternalLinks(True)
         self.browser.setStyleSheet(
-            "QTextBrowser { background-color: #ffffff; color: #1e293b; border: 1px solid #d1d5db; border-radius: 8px; padding: 10px; }"
+            f"QTextBrowser {{ background-color: {palette['bg_surface']}; "
+            f"color: {palette['text_primary']}; "
+            f"border: 1px solid {palette['border_subtle']}; "
+            "border-radius: 8px; padding: 12px; }"
         )
 
         if os.path.isfile(self.doc_path):
             with open(self.doc_path, "r", encoding="utf-8") as f:
-                self.browser.setHtml(f.read())
+                html = f.read()
+            if palette["mode"] == "dark":
+                dark_override = (
+                    "<style>"
+                    f"body {{ background: {palette['bg_canvas']} !important; color: {palette['text_primary']} !important; }}"
+                    f".container {{ background: {palette['bg_surface']} !important; border-color: {palette['border_subtle']} !important; color: {palette['text_primary']} !important; }}"
+                    f"h1 {{ color: {palette['text_primary']} !important; border-color: {palette['accent_solid']} !important; }}"
+                    f"h2 {{ color: {palette['accent_primary']} !important; border-color: {palette['border_subtle']} !important; }}"
+                    f"h3, p, li, td {{ color: {palette['text_primary']} !important; }}"
+                    f"th {{ background: {palette['bg_surface_elevated']} !important; color: {palette['text_primary']} !important; border-color: {palette['border_subtle']} !important; }}"
+                    f"td {{ border-color: {palette['border_subtle']} !important; }}"
+                    f"code {{ background: {palette['bg_surface_elevated']} !important; color: {palette['accent_primary']} !important; }}"
+                    f".meta {{ background: {palette['accent_tint']} !important; border-color: {palette['accent_primary']} !important; }}"
+                    f".tip {{ background: #132A21 !important; border-color: {palette['status_success']} !important; }}"
+                    f".warn {{ background: #2B2210 !important; border-color: {palette['status_warning']} !important; }}"
+                    f"a {{ color: {palette['accent_primary']} !important; }}"
+                    "</style>"
+                )
+                html = html.replace("</head>", f"{dark_override}</head>")
+            self.browser.setHtml(html)
         else:
             self.browser.setPlainText(
                 f"{APP_NAME} (v{APP_VERSION}) by {APP_DEVELOPER}\n\nDocumentation file not found at:\n{self.doc_path}"
@@ -89,6 +113,10 @@ class DocumentationDialog(QDialog):
         btn_row.addWidget(close_btn)
 
         layout.addLayout(btn_row)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        apply_windows_titlebar_theme(self, detect_active_theme_mode(self))
 
     def _open_in_browser(self):
         if os.path.isfile(self.doc_path):
@@ -169,14 +197,15 @@ class AboutDialog(QDialog):
         details_hdr.setObjectName("SectionHeader")
         details_layout.addWidget(details_hdr)
 
+        accent = get_palette(detect_active_theme_mode(self))["accent_primary"]
         details_body = QLabel(
             f"• <b>Developer:</b> {APP_DEVELOPER}<br>"
             "• <b>Capacity:</b> Up to <b>1,000,000,000</b> (1 Billion) entries per batch with O(1) virtual storage<br>"
             "• <b>Engine:</b> Multi-core parallel processing + PySide6 Fluent UI + SQLite3 WAL<br>"
             "• <b>Database Scaling:</b> Mantra deduplication, paginated viewer, and automatic multi-file DB chunking<br>"
             "• <b>Platforms &amp; Mode:</b> Windows, Ubuntu Linux &amp; macOS — 100% Offline standalone application<br>"
-            '• <b>GitHub Repository:</b> <a href="https://github.com/tom123451989/AlphaNumericPatternSeries" '
-            'style="color: #0078d4;">github.com/tom123451989/AlphaNumericPatternSeries</a>'
+            f'• <b>GitHub Repository:</b> <a href="{GITHUB_URL}" '
+            f'style="color: {accent};">github.com/tom123451989/AlphaNumericPatternSeries</a>'
         )
         details_body.setOpenExternalLinks(True)
         details_body.setWordWrap(True)
@@ -196,10 +225,10 @@ class AboutDialog(QDialog):
 
         guide_body = QLabel(
             "<b>1. Enter Starting Value &amp; Count:</b> Type a starting code ending in letters (e.g. <code>A1JAVRIP</code>) and pick 1–1,000,000,000 entries.<br>"
-            "<b>2. Generate Series:</b> Click <b>Generate Series</b> (or select cores with <b>⚡ CPU Cores</b>) to view the latest 50 rows descending.<br>"
-            "<b>3. Save &amp; Chain:</b> Click <b>Save Generated Entries to Database</b>, use <b>Use Latest Sequence as Start</b>, or run <b>▶ Auto</b> to loop continuously.<br>"
-            "<b>4. Manage &amp; Split Database:</b> Open <b>View Saved Database</b> to inspect billion-entry batches, export TXT/CSV, backup/import, or split large DBs via <b>Split DB / Chunks...</b>.<br>"
-            "<b>5. Notes &amp; Export:</b> Record project notes anytime in <b>Notes</b> or export full sequences via TXT/CSV."
+            "<b>2. Generate Series:</b> Click <b>Generate Series</b> (or select cores with <b>CPU Cores</b>) to view the latest 50 rows descending.<br>"
+            "<b>3. Save &amp; Chain:</b> Click <b>Save Generated Entries to Database</b>, use <b>Use Latest Sequence as Start</b>, or run <b>▶ Auto</b> to loop.<br>"
+            "<b>4. Manage &amp; Split Database:</b> Use the <b>Database</b> rail page or <b>View Saved Database</b> to inspect billion-entry batches, export TXT/CSV/JSONL, or configure chunks.<br>"
+            "<b>5. Notes &amp; Export:</b> Record project notes anytime in <b>Notes</b> or export full sequences via TXT/CSV/JSONL."
         )
         guide_body.setWordWrap(True)
         guide_layout.addWidget(guide_body)
@@ -212,7 +241,7 @@ class AboutDialog(QDialog):
         doc_layout.setContentsMargins(16, 12, 16, 12)
 
         self.doc_link_lbl = QLabel(
-            '📖 <a href="#open-docs" style="color: #0078d4; font-weight: 600; text-decoration: underline;">'
+            f'📖 <a href="#open-docs" style="color: {accent}; font-weight: 600; text-decoration: underline;">'
             'Click here to open Complete App Detailed Documentation &amp; New User Guide</a>'
         )
         self.doc_link_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
@@ -230,6 +259,10 @@ class AboutDialog(QDialog):
         close_btn.clicked.connect(self.accept)
         btn_row.addWidget(close_btn)
         layout.addLayout(btn_row)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        apply_windows_titlebar_theme(self, detect_active_theme_mode(self))
 
     def open_documentation(self, _link: str = ""):
         """

@@ -31,6 +31,15 @@ class SpreadsheetTableModel(QAbstractTableModel):
         self.codes: List[str] = []
         self._total_entries: int = 0
         self._display_count: int = 0
+        self._template: Optional[str] = None
+
+    def set_template(self, template: Optional[str]) -> None:
+        self.beginResetModel()
+        self._template = template or None
+        self.endResetModel()
+
+    def get_template(self) -> Optional[str]:
+        return self._template
 
     def set_codes(self, codes: List[str]) -> None:
         """
@@ -110,7 +119,7 @@ class SpreadsheetTableModel(QAbstractTableModel):
                 return self.codes[entry_idx]
             elif col == 1:
                 # Second column displays COMPLETE expression generated using PREVIOUS sequence value
-                return format_expression(self.codes[entry_idx - 1])
+                return format_expression(self.codes[entry_idx - 1], template=self._template)
 
         elif role == Qt.ItemDataRole.TextAlignmentRole:
             return Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
@@ -135,7 +144,7 @@ class SpreadsheetTableModel(QAbstractTableModel):
         """
         if 0 <= row < self._display_count:
             entry_idx = self._total_entries - row
-            return self.codes[entry_idx], format_expression(self.codes[entry_idx - 1])
+            return self.codes[entry_idx], format_expression(self.codes[entry_idx - 1], template=self._template)
         raise IndexError(f"Row {row} out of range (0..{self._display_count - 1})")
 
     def get_first_sequence(self) -> Optional[str]:
@@ -160,7 +169,7 @@ class SpreadsheetTableModel(QAbstractTableModel):
         """
         for i in range(self._total_entries):
             seq = self.codes[i + 1]
-            expr = format_expression(self.codes[i])
+            expr = format_expression(self.codes[i], template=self._template)
             yield (i + 1, seq, expr)
 
     def iter_displayed_entries(self) -> Generator[Tuple[int, str, str], None, None]:
@@ -170,7 +179,7 @@ class SpreadsheetTableModel(QAbstractTableModel):
         for r in range(self._display_count):
             entry_idx = self._total_entries - r
             seq = self.codes[entry_idx]
-            expr = format_expression(self.codes[entry_idx - 1])
+            expr = format_expression(self.codes[entry_idx - 1], template=self._template)
             yield (entry_idx, seq, expr)
 
     def get_tsv_for_selection(self, selected_indexes: List[QModelIndex]) -> str:
@@ -184,7 +193,7 @@ class SpreadsheetTableModel(QAbstractTableModel):
             for r in range(self._display_count):
                 entry_idx = self._total_entries - r
                 seq = self.codes[entry_idx]
-                expr = format_expression(self.codes[entry_idx - 1])
+                expr = format_expression(self.codes[entry_idx - 1], template=self._template)
                 lines.append(f"{seq}\t{expr}")
             return "\n".join(lines)
 
@@ -196,7 +205,11 @@ class SpreadsheetTableModel(QAbstractTableModel):
             if r not in rows_dict:
                 rows_dict[r] = {}
             entry_idx = self._total_entries - r
-            val = self.codes[entry_idx] if c == 0 else format_expression(self.codes[entry_idx - 1])
+            val = (
+                self.codes[entry_idx]
+                if c == 0
+                else format_expression(self.codes[entry_idx - 1], template=self._template)
+            )
             rows_dict[r][c] = val
 
         sorted_rows = sorted(rows_dict.keys())

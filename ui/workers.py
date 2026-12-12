@@ -348,6 +348,7 @@ class SeriesExportWorker(QThread):
 
     def run(self):
         import csv
+        import json
 
         try:
             written = 0
@@ -360,6 +361,25 @@ class SeriesExportWorker(QThread):
                         if self._is_cancelled:
                             break
                         writer.writerow([seq, expr])
+                        written = entry_num
+                        if entry_num % step == 0 or entry_num == self.total:
+                            self.progress.emit(entry_num, self.total)
+            elif self.fmt == "jsonl":
+                with open(self.file_path, "w", encoding="utf-8") as f:
+                    for entry_num, seq, expr in self.entries_iter:
+                        if self._is_cancelled:
+                            break
+                        f.write(
+                            json.dumps(
+                                {
+                                    "entry": entry_num,
+                                    "sequence": seq,
+                                    "expression": expr,
+                                },
+                                ensure_ascii=False,
+                            )
+                            + "\n"
+                        )
                         written = entry_num
                         if entry_num % step == 0 or entry_num == self.total:
                             self.progress.emit(entry_num, self.total)
@@ -387,36 +407,117 @@ class SeriesExportWorker(QThread):
 
 class DatabaseStatsWorker(QThread):
     """
-    Background worker that collects active database + chunk shard statistics
-    and recent batch metadata without freezing the UI thread.
+    Background worker that collects active/shard database statistics and
+    paginated, searchable batch metadata without freezing the UI thread.
     """
 
-    finished = Signal(dict)  # {"stats": ..., "recent_batches": ...}
+    finished = Signal(dict)
     error = Signal(str)
 
-    def __init__(self, db_manager: DatabaseManager, limit: int = 8, parent=None):
+    def __init__(
+        self,
+        db_manager: DatabaseManager,
+        target_db_path: Optional[str] = None,
+        search_term: Optional[str] = None,
+        sort_by: str = "date_desc",
+        limit: int = 50,
+        offset: int = 0,
+        parent=None,
+    ):
         super().__init__(parent)
         self.db_manager = db_manager
+        self.target_db_path = target_db_path
+        self.search_term = search_term
+        self.sort_by = sort_by
         self.limit = limit
+        self.offset = offset
 
     def run(self):
         import os
 
         try:
-            db_path = self.db_manager.db_path
-            active_size = os.path.getsize(db_path) if os.path.isfile(db_path) else 0
+            root_path = self.db_manager.db_path
+            active_size = os.path.getsize(root_path) if os.path.isfile(root_path) else 0
             active_batches = self.db_manager.get_batches_count()
             shards = self.db_manager.get_shards()
             active_entries = self.db_manager.get_total_entries_count()
-            recent = self.db_manager.get_batches(limit=self.limit, offset=0)
+            split_cfg = self.db_manager.get_split_settings()
+
+            query_mgr = (
+                DatabaseManager(db_path=self.target_db_path, is_shard=True)
+                if self.target_db_path and self.target_db_path != root_path
+                else self.db_manager
+            )
+            term = self.search_term.strip() if self.search_term and self.search_term.strip() else None
+            filtered_count = query_mgr.get_batches_count(search_term=term)
+            recent = query_mgr.get_batches(
+                search_term=term,
+                sort_by=self.sort_by,
+                limit=self.limit,
+                offset=self.offset,
+            )
             self.finished.emit({
                 "stats": {
                     "active_size_bytes": active_size,
                     "active_batches": active_batches,
                     "chunk_count": len(shards),
                     "active_entries": active_entries,
+                    "shards": shards,
+                    "split_cfg": split_cfg,
                 },
+                "filtered_count": filtered_count,
                 "recent_batches": recent,
+            })
+        except Exception as exc:
+            self.error.emit(str(exc))
+
+
+class ReleaseCheckWorker(QThread):
+    """
+    Non-blocking worker that checks GitHub Releases for newer app versions.
+    """
+
+    finished = Signal(dict)
+    error = Signal(str)
+
+    def __init__(self, current_version: str, api_url: str, parent=None):
+        super().__init__(parent)
+        self.current_version = current_version
+        self.api_url = api_url
+
+    @staticmethod
+    def _parse_semver(tag: str) -> Tuple[int, ...]:
+        cleaned = str(tag or "").lstrip("vV").split("-")[0]
+        parts = []
+        for piece in cleaned.split("."):
+            try:
+                parts.append(int(piece))
+            except ValueError:
+                parts.append(0)
+        return tuple(parts)
+
+    def run(self):
+        import json
+        import urllib.request
+
+        try:
+            req = urllib.request.Request(
+                self.api_url,
+                headers={"User-Agent": "AlphaNumericPatternSeries/2.0", "Accept": "application/vnd.github+json"},
+            )
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+
+            latest_tag = data.get("tag_name", "")
+            latest_ver = self._parse_semver(latest_tag)
+            current_ver = self._parse_semver(self.current_version)
+            self.finished.emit({
+                "latest_tag": latest_tag,
+                "current_version": self.current_version,
+                "update_available": latest_ver > current_ver,
+                "html_url": data.get("html_url", ""),
+                "name": data.get("name", latest_tag),
+                "published_at": data.get("published_at", ""),
             })
         except Exception as exc:
             self.error.emit(str(exc))

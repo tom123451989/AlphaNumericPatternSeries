@@ -3,8 +3,14 @@ Unit tests for Expression Formatter.
 Verifies Test D: exact expression structure and replacement in all three positions.
 """
 
+import pytest
 import re
-from core.expression_formatter import format_expression, verify_expression
+from core.expression_formatter import (
+    DEFAULT_EXPRESSION_TEMPLATE,
+    format_expression,
+    validate_expression_template,
+    verify_expression,
+)
 
 
 def test_test_d_expression_formatting():
@@ -36,3 +42,15 @@ def test_various_codes_formatting():
         assert expr.endswith(f" times] {c} number")
         # Check occurrences count
         assert expr.count(c) == 3
+
+
+def test_custom_expression_templates_and_validation():
+    assert validate_expression_template(DEFAULT_EXPRESSION_TEMPLATE) == DEFAULT_EXPRESSION_TEMPLATE
+    custom = validate_expression_template("Code={CODE} :: Up({CODE})")
+    assert format_expression("A1Z", template=custom) == "Code=A1Z :: Up(A1Z)"
+    assert verify_expression("A1Z", "Code=A1Z :: Up(A1Z)", template=custom) is True
+
+    with pytest.raises(ValueError):
+        validate_expression_template("")
+    with pytest.raises(ValueError):
+        validate_expression_template("NO_PLACEHOLDER_HERE")

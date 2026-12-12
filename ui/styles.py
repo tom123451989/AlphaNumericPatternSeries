@@ -684,6 +684,30 @@ def get_stylesheet(theme_mode: str = "dark") -> str:
     return qss
 
 
+def detect_active_theme_mode(widget=None) -> str:
+    """
+    Resolve active theme mode ('dark' or 'light') from widget parent chain or app state.
+    Defaults to Dark primary when no parent MainWindow attribute is found.
+    """
+    cur = widget
+    while cur is not None:
+        if hasattr(cur, "current_theme"):
+            return resolve_theme_mode(getattr(cur, "current_theme"))
+        cur = cur.parent() if hasattr(cur, "parent") and callable(cur.parent) else None
+
+    try:
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance()
+        if app is not None:
+            for top in app.topLevelWidgets():
+                if hasattr(top, "current_theme"):
+                    return resolve_theme_mode(getattr(top, "current_theme"))
+    except Exception:
+        pass
+    return "dark"
+
+
 def apply_windows_titlebar_theme(widget, theme_mode: str = "dark") -> None:
     """
     Enable native Windows 11 DWM dark/light titlebar attribute when running on Windows.

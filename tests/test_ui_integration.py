@@ -814,3 +814,151 @@ def test_background_series_export_worker(qapp, tmp_path, monkeypatch):
     assert "EXP1E" in csv_content
 
     window.close()
+
+
+def test_v2_version_dark_docs_templates_jsonl_and_bounded_auto(qapp, tmp_path, monkeypatch):
+    """
+    Verify v2.0.0 upgrades:
+    - Single-source APP_VERSION ('2.0.0')
+    - Dark-mode adapted DocumentationDialog
+    - Custom expression templates synced with SpreadsheetTableModel & SQLite
+    - Streaming JSONL export off the GUI thread
+    - Bounded Auto mode stopping after N cycles + worker cancellation API
+    """
+    import json
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QFileDialog
+    from core.version import APP_VERSION
+    from ui.about_dialog import AboutDialog, DocumentationDialog
+
+    assert APP_VERSION == "2.0.0"
+
+    db_path = str(tmp_path / "v2_features_test.sqlite3")
+    db_mgr = DatabaseManager(db_path=db_path)
+    window = MainWindow(db_manager=db_mgr)
+
+    # Dark documentation dialog styling
+    about = AboutDialog(parent=window)
+    doc = DocumentationDialog(parent=about)
+    assert "v2.0.0" in doc.browser.toPlainText()
+    assert "#1E222B" in doc.browser.styleSheet() or "#1e222b" in doc.browser.styleSheet().lower()
+    doc.close()
+    about.close()
+
+    # Select custom template and verify preview + live spreadsheet update
+    custom_idx = window.template_combo.findData("__custom__")
+    window.template_combo.setCurrentIndex(custom_idx)
+    window.template_input.setText("ITEM:{CODE}")
+    window.start_input.setText("TMPL1A")
+    window.count_input.setValue(3)
+    window.generate_series()
+    if window.generation_worker:
+        wait_for_worker(window.generation_worker)
+
+    row0_seq, row0_expr = window.table_model.get_row(0)
+    assert row0_seq == "TMPL1D"
+    assert row0_expr == "ITEM:TMPL1C"
+    assert db_mgr.get_setting("expression_template") == "ITEM:{CODE}"
+
+    # Export JSONL via SeriesExportWorker
+    jsonl_out = str(tmp_path / "out.jsonl")
+    monkeypatch.setattr(
+        QFileDialog, "getSaveFileName", lambda *args, **kwargs: (jsonl_out, "JSON Lines (*.jsonl)")
+    )
+    window.export_jsonl()
+    if window.export_worker:
+        wait_for_worker(window.export_worker)
+    with open(jsonl_out, "r", encoding="utf-8") as f:
+        records = [json.loads(line) for line in f.read().splitlines() if line.strip()]
+    assert len(records) == 3
+    assert records[0]["sequence"] == "TMPL1B"
+    assert records[0]["expression"] == "ITEM:TMPL1A"
+
+    # Bounded Auto Mode (stop automatically after 2 cycles)
+    window.auto_max_cycles_spin.setValue(2)
+    window.start_auto()
+    deadline = time.time() + 10.0
+    while window.is_auto_running and time.time() < deadline:
+        qapp.processEvents()
+        QTest.qWait(25)
+    assert window.is_auto_running is False
+    assert window.auto_cycles_completed == 2
+
+    # Cancellation method safety check
+    window.count_input.setValue(50_000)
+    window.generate_series()
+    window.cancel_active_task()
+    assert "Cancelled" in window.results_badge.text()
+
+    window.close()
+
+
+def test_v2_embedded_database_search_delete_and_release_worker(qapp, tmp_path, monkeypatch):
+    """
+    Verify embedded Database explorer search, deletion, Notes sync, and ReleaseCheckWorker.
+    """
+    import io
+    import json
+    import urllib.request
+    from core.version import RELEASES_API_URL
+    from ui.workers import ReleaseCheckWorker
+
+    db_path = str(tmp_path / "v2_embedded_db.sqlite3")
+    db_mgr = DatabaseManager(db_path=db_path)
+
+    with db_mgr.connection_scope() as conn:
+        cur = conn.cursor()
+        cur.executemany(
+            "INSERT INTO generation_batches (created_at, starting_code, requested_entries, first_sequence, last_sequence, mantra_text) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                ("2026-12-10 10:00:00", "ALPHA1A", 5, "ALPHA1B", "ALPHA1F", "M1"),
+                ("2026-12-11 10:00:00", "OMEGA1A", 7, "OMEGA1B", "OMEGA1H", "TARGET_MANTRA"),
+            ],
+        )
+        conn.commit()
+
+    window = MainWindow(db_manager=db_mgr)
+    window.nav_rail.select_item("database")
+    if window.db_stats_worker:
+        wait_for_worker(window.db_stats_worker)
+    assert window._embedded_db_model.rowCount() == 2
+
+    # Search embedded DB for TARGET_MANTRA
+    window.embedded_db_search.setText("TARGET_MANTRA")
+    window._on_embedded_db_filter_changed()
+    if window.db_stats_worker:
+        wait_for_worker(window.db_stats_worker)
+    assert window._embedded_db_model.rowCount() == 1
+    assert window._embedded_db_model.get_batch_at(0)["starting_code"] == "OMEGA1A"
+
+    # Delete selected batch from embedded view
+    window.embedded_db_table.selectRow(0)
+    window._delete_embedded_selected()
+    if window.db_stats_worker:
+        wait_for_worker(window.db_stats_worker)
+    assert window._embedded_db_model.rowCount() == 0
+
+    # Mock ReleaseCheckWorker API response
+    fake_payload = json.dumps(
+        {"tag_name": "v9.9.9", "html_url": "https://example.com/v9.9.9", "name": "v9.9.9"}
+    ).encode("utf-8")
+
+    class _FakeResp:
+        def __enter__(self):
+            return io.BytesIO(fake_payload)
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=8: _FakeResp())
+    worker = ReleaseCheckWorker("2.0.0", RELEASES_API_URL, parent=window)
+    results = []
+    worker.finished.connect(results.append)
+    worker.start()
+    wait_for_worker(worker)
+    assert len(results) == 1
+    assert results[0]["update_available"] is True
+    assert results[0]["latest_tag"] == "v9.9.9"
+
+    window.close()

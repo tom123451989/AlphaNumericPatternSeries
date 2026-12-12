@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
 )
 
 from database.database_manager import DatabaseManager
+from ui.styles import apply_windows_titlebar_theme, detect_active_theme_mode
 from ui.table_models import DatabaseEntriesTableModel
 from ui.workers import BatchExportWorker, DatabaseLoadWorker
 
@@ -70,6 +71,10 @@ class BatchDetailWindow(QDialog):
         self.table_model = DatabaseEntriesTableModel(self)
         self._init_ui()
         self._load_current_view()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        apply_windows_titlebar_theme(self, detect_active_theme_mode(self))
 
     def _init_ui(self):
         main_layout = QVBoxLayout(self)

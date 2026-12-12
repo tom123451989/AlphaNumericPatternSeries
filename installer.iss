@@ -2,7 +2,7 @@
 ; Inno Setup 7 Configuration Script (Includes Components, Source Code, & Dependency Auto-Installer)
 
 #define MyAppName "AlphaNumeric Pattern Series Generator"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "2.0.0"
 #define MyAppPublisher "Chotu TPP"
 #define MyAppExeName "AlphaNumericPatternSeries.exe"
 #define MyAppId "{{D377A37-9421-4DB3-A500-481E8CA10B1A}"

@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from database.database_manager import DatabaseManager
+from ui.styles import apply_windows_titlebar_theme, detect_active_theme_mode
 
 
 class CpuCoresDialog(QDialog):
@@ -38,6 +39,10 @@ class CpuCoresDialog(QDialog):
         self.resize(520, 380)
         self.setMinimumWidth(460)
         self._init_ui()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        apply_windows_titlebar_theme(self, detect_active_theme_mode(self))
 
     def _init_ui(self):
         layout = QVBoxLayout(self)

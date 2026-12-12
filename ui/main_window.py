@@ -17,10 +17,11 @@ import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-from PySide6.QtCore import QModelIndex, QSize, Qt, QTimer
-from PySide6.QtGui import QFont, QGuiApplication, QKeySequence, QShortcut
+from PySide6.QtCore import QModelIndex, QSize, Qt, QTimer, QUrl
+from PySide6.QtGui import QDesktopServices, QFont, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
+    QComboBox,
     QDialog,
     QFileDialog,
     QFrame,
@@ -42,10 +43,17 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.expression_formatter import format_expression
+from core.expression_formatter import (
+    DEFAULT_EXPRESSION_TEMPLATE,
+    EXPRESSION_PRESETS,
+    format_expression,
+    validate_expression_template,
+)
 from core.sequence_generator import MAX_ENTRIES_LIMIT, split_start_code
+from core.version import APP_DEVELOPER, APP_NAME, APP_VERSION, RELEASES_API_URL
 from database.database_manager import DatabaseManager
 from ui.about_dialog import AboutDialog, DocumentationDialog, resolve_asset_file
+from ui.batch_detail_window import BatchDetailWindow
 from ui.cpu_cores_dialog import CpuCoresDialog
 from ui.database_window import DatabaseWindow
 from ui.db_chunks_dialog import DbChunksDialog, _fmt_size
@@ -59,6 +67,7 @@ from ui.workers import (
     DatabaseSaveWorker,
     DatabaseStatsWorker,
     GenerationWorker,
+    ReleaseCheckWorker,
     SeriesExportWorker,
 )
 
@@ -85,7 +94,20 @@ class MainWindow(QMainWindow):
         self.save_worker: Optional[DatabaseSaveWorker] = None
         self.export_worker: Optional[SeriesExportWorker] = None
         self.db_stats_worker: Optional[DatabaseStatsWorker] = None
+        self.release_worker: Optional[ReleaseCheckWorker] = None
         self.notes_window: Optional[NotesWindow] = None
+        self._gen_started_at: float = 0.0
+
+        # Embedded database browser state
+        self._db_page_size: int = 25
+        self._db_current_page: int = 0
+        self._db_total_batches: int = 0
+        self._db_total_pages: int = 1
+        self._db_selected_path: Optional[str] = None
+        self._db_search_timer = QTimer(self)
+        self._db_search_timer.setSingleShot(True)
+        self._db_search_timer.setInterval(250)
+        self._db_search_timer.timeout.connect(self._on_embedded_db_filter_changed)
 
         # Multi-core hardware allocation
         self.max_system_cores: int = os.cpu_count() or 1
@@ -98,6 +120,17 @@ class MainWindow(QMainWindow):
         # Auto continuous loop engine
         self.is_auto_running: bool = False
         self.auto_cycles_completed: int = 0
+        saved_max_cycles = self.db_manager.get_setting("auto_max_cycles", default="0")
+        try:
+            self.auto_max_cycles: int = max(0, int(saved_max_cycles))
+        except ValueError:
+            self.auto_max_cycles = 0
+
+        # Active expression template
+        saved_tmpl = self.db_manager.get_setting(
+            "expression_template", default=DEFAULT_EXPRESSION_TEMPLATE
+        )
+        self.current_expression_template: str = saved_tmpl or DEFAULT_EXPRESSION_TEMPLATE
 
         # Completion sound preference & anti-spam cooldown for Auto Mode
         self.sound_enabled: bool = (
@@ -106,6 +139,8 @@ class MainWindow(QMainWindow):
         self._last_sound_time: float = 0.0
 
         self.table_model = SpreadsheetTableModel(self)
+        if self.current_expression_template != DEFAULT_EXPRESSION_TEMPLATE:
+            self.table_model.set_template(self.current_expression_template)
         self._embedded_db_model = BatchSummaryTableModel(self)
 
         self._init_ui()
@@ -191,6 +226,15 @@ class MainWindow(QMainWindow):
         self.progress_bar.setVisible(False)
         self.progress_bar.setFixedWidth(180)
         self.status_bar.addPermanentWidget(self.progress_bar)
+
+        self.cancel_worker_btn = QPushButton("Cancel")
+        self.cancel_worker_btn.setObjectName("DangerButton")
+        self.cancel_worker_btn.setFixedHeight(22)
+        self.cancel_worker_btn.setVisible(False)
+        self.cancel_worker_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.cancel_worker_btn.clicked.connect(self.cancel_active_task)
+        self.status_bar.addPermanentWidget(self.cancel_worker_btn)
+
         self.status_bar.addPermanentWidget(self.status_db_path)
 
     # ------------------------------------------------------------------
@@ -295,6 +339,40 @@ class MainWindow(QMainWindow):
         params_row.addLayout(count_col, stretch=2)
 
         input_card.body_layout.addLayout(params_row)
+
+        # Expression Pattern Selector Row (Classic Knuth Arrow + Custom {CODE} Templates)
+        tmpl_row = QHBoxLayout()
+        tmpl_row.setSpacing(8)
+        tmpl_lbl = QLabel("Expression Pattern:")
+        tmpl_lbl.setObjectName("SectionHeader")
+        tmpl_row.addWidget(tmpl_lbl)
+
+        self.template_combo = QComboBox()
+        matched_preset = False
+        for preset_name, preset_fmt in EXPRESSION_PRESETS:
+            self.template_combo.addItem(preset_name, preset_fmt)
+            if self.current_expression_template == preset_fmt:
+                matched_preset = True
+        self.template_combo.addItem("Custom Template...", "__custom__")
+        if matched_preset:
+            idx = next(
+                i for i, (_, p) in enumerate(EXPRESSION_PRESETS) if p == self.current_expression_template
+            )
+            self.template_combo.setCurrentIndex(idx)
+        else:
+            self.template_combo.setCurrentIndex(self.template_combo.count() - 1)
+        self.template_combo.currentIndexChanged.connect(self._on_template_preset_changed)
+        tmpl_row.addWidget(self.template_combo, stretch=1)
+
+        self.template_input = QLineEdit()
+        self.template_input.setObjectName("CodeInput")
+        self.template_input.setText(self.current_expression_template)
+        self.template_input.setPlaceholderText("Custom template containing {CODE} placeholder...")
+        self.template_input.setReadOnly(matched_preset)
+        self.template_input.textChanged.connect(self._on_custom_template_edited)
+        tmpl_row.addWidget(self.template_input, stretch=2)
+
+        input_card.body_layout.addLayout(tmpl_row)
 
         # Focused Primary Action Strip (2 clean rows so zero labels ever truncate)
         primary_actions = QHBoxLayout()
@@ -478,6 +556,11 @@ class MainWindow(QMainWindow):
         self.export_csv_btn.clicked.connect(self.export_csv)
         export_bar.addWidget(self.export_csv_btn)
 
+        self.export_jsonl_btn = QPushButton("Export Full JSONL")
+        self.export_jsonl_btn.setMinimumHeight(34)
+        self.export_jsonl_btn.clicked.connect(self.export_jsonl)
+        export_bar.addWidget(self.export_jsonl_btn)
+
         export_bar.addStretch()
         results_card.body_layout.addLayout(export_bar)
         layout.addWidget(results_card, stretch=1)
@@ -503,32 +586,44 @@ class MainWindow(QMainWindow):
         tiles_row.addWidget(self.db_tile_total_entries)
         stats_card.body_layout.addLayout(tiles_row)
 
+        quota_row = QHBoxLayout()
+        quota_row.setSpacing(12)
+        self.db_quota_lbl = QLabel("Auto-Split Threshold Quota:")
+        self.db_quota_lbl.setObjectName("HeaderSubtitle")
+        quota_row.addWidget(self.db_quota_lbl)
+        self.db_quota_bar = QProgressBar()
+        self.db_quota_bar.setRange(0, 100)
+        self.db_quota_bar.setValue(0)
+        self.db_quota_bar.setFormat("Active DB size threshold")
+        quota_row.addWidget(self.db_quota_bar, stretch=1)
+        stats_card.body_layout.addLayout(quota_row)
+
         actions_row = QHBoxLayout()
         actions_row.setSpacing(8)
 
-        open_explorer_btn = QPushButton("Open Full Database Explorer")
+        open_explorer_btn = QPushButton("Pop Out Full Explorer")
         open_explorer_btn.setObjectName("PrimaryButton")
-        open_explorer_btn.setMinimumHeight(36)
+        open_explorer_btn.setMinimumHeight(34)
         open_explorer_btn.clicked.connect(self.open_database_viewer)
         actions_row.addWidget(open_explorer_btn)
 
         split_btn = QPushButton("Configure Split DB / Chunks...")
-        split_btn.setMinimumHeight(36)
+        split_btn.setMinimumHeight(34)
         split_btn.clicked.connect(self._open_chunks_dialog_from_page)
         actions_row.addWidget(split_btn)
 
         bkp_btn = QPushButton("Backup Database...")
-        bkp_btn.setMinimumHeight(36)
+        bkp_btn.setMinimumHeight(34)
         bkp_btn.clicked.connect(self.backup_database)
         actions_row.addWidget(bkp_btn)
 
         imp_btn = QPushButton("Import / Restore...")
-        imp_btn.setMinimumHeight(36)
+        imp_btn.setMinimumHeight(34)
         imp_btn.clicked.connect(self.import_database)
         actions_row.addWidget(imp_btn)
 
-        refresh_btn = QPushButton("Refresh Stats")
-        refresh_btn.setMinimumHeight(36)
+        refresh_btn = QPushButton("Refresh")
+        refresh_btn.setMinimumHeight(34)
         refresh_btn.clicked.connect(self._refresh_embedded_database_page)
         actions_row.addWidget(refresh_btn)
 
@@ -537,12 +632,40 @@ class MainWindow(QMainWindow):
         layout.addWidget(stats_card)
 
         recent_card = ModularCard(
-            "Recent Saved Batches (Double-click to Load into Generator)",
+            "Saved Database Explorer (Search, Filter, Paginate & Inspect)",
             "Paginated",
             padding=16,
             spacing=12,
         )
         self.db_page_badge = recent_card.badge_label
+
+        # Inline Search, Chunk Switcher, and Sort Controls
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(8)
+
+        self.embedded_db_shard_combo = QComboBox()
+        self.embedded_db_shard_combo.addItem("Active Database", None)
+        self.embedded_db_shard_combo.setMinimumWidth(180)
+        self.embedded_db_shard_combo.currentIndexChanged.connect(self._on_embedded_db_shard_changed)
+        filter_row.addWidget(self.embedded_db_shard_combo, stretch=1)
+
+        self.embedded_db_search = QLineEdit()
+        self.embedded_db_search.setPlaceholderText("Search batch ID, code, mantra, or sequence...")
+        self.embedded_db_search.textChanged.connect(lambda _txt: self._db_search_timer.start())
+        self.embedded_db_search.returnPressed.connect(self._on_embedded_db_filter_changed)
+        filter_row.addWidget(self.embedded_db_search, stretch=2)
+
+        self.embedded_db_sort = QComboBox()
+        self.embedded_db_sort.addItem("Newest First", "date_desc")
+        self.embedded_db_sort.addItem("Oldest First", "date_asc")
+        self.embedded_db_sort.addItem("Most Entries", "entries_desc")
+        self.embedded_db_sort.addItem("Fewest Entries", "entries_asc")
+        self.embedded_db_sort.addItem("Code A–Z", "code_asc")
+        self.embedded_db_sort.currentIndexChanged.connect(self._on_embedded_db_filter_changed)
+        filter_row.addWidget(self.embedded_db_sort, stretch=1)
+
+        recent_card.body_layout.addLayout(filter_row)
+
         self.embedded_db_table = QTableView()
         self.embedded_db_table.setModel(self._embedded_db_model)
         self.embedded_db_table.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
@@ -560,6 +683,45 @@ class MainWindow(QMainWindow):
         self.embedded_db_table.setColumnWidth(5, 132)
         self.embedded_db_table.doubleClicked.connect(self._on_embedded_batch_double_clicked)
         recent_card.body_layout.addWidget(self.embedded_db_table, stretch=1)
+
+        # Inline Pagination & Row Actions Bar
+        db_footer = QHBoxLayout()
+        db_footer.setSpacing(8)
+
+        self.db_prev_btn = QPushButton("‹ Prev")
+        self.db_prev_btn.setMinimumHeight(32)
+        self.db_prev_btn.clicked.connect(self._on_embedded_db_prev)
+        db_footer.addWidget(self.db_prev_btn)
+
+        self.db_page_lbl = QLabel("Page 1 of 1")
+        self.db_page_lbl.setObjectName("HeaderSubtitle")
+        db_footer.addWidget(self.db_page_lbl)
+
+        self.db_next_btn = QPushButton("Next ›")
+        self.db_next_btn.setMinimumHeight(32)
+        self.db_next_btn.clicked.connect(self._on_embedded_db_next)
+        db_footer.addWidget(self.db_next_btn)
+
+        db_footer.addStretch()
+
+        self.db_inspect_btn = QPushButton("Inspect Selected")
+        self.db_inspect_btn.setMinimumHeight(32)
+        self.db_inspect_btn.clicked.connect(self._inspect_embedded_selected)
+        db_footer.addWidget(self.db_inspect_btn)
+
+        self.db_load_btn = QPushButton("Load into Generator")
+        self.db_load_btn.setObjectName("PrimaryButton")
+        self.db_load_btn.setMinimumHeight(32)
+        self.db_load_btn.clicked.connect(self._load_embedded_selected)
+        db_footer.addWidget(self.db_load_btn)
+
+        self.db_delete_btn = QPushButton("Delete Batch")
+        self.db_delete_btn.setObjectName("DangerButton")
+        self.db_delete_btn.setMinimumHeight(32)
+        self.db_delete_btn.clicked.connect(self._delete_embedded_selected)
+        db_footer.addWidget(self.db_delete_btn)
+
+        recent_card.body_layout.addLayout(db_footer)
         layout.addWidget(recent_card, stretch=1)
 
         return page
@@ -594,6 +756,11 @@ class MainWindow(QMainWindow):
         footer.addWidget(self.embedded_notes_stats)
         footer.addStretch()
 
+        export_notes_btn = QPushButton("Export Notes (.txt)")
+        export_notes_btn.setMinimumHeight(36)
+        export_notes_btn.clicked.connect(self._export_embedded_notes)
+        footer.addWidget(export_notes_btn)
+
         save_notes_btn = QPushButton("Save Notes to Database")
         save_notes_btn.setObjectName("SuccessButton")
         save_notes_btn.setMinimumHeight(36)
@@ -610,16 +777,18 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(24, 16, 24, 16)
         layout.setSpacing(16)
 
-        cpu_card = ModularCard("Parallel Execution & Threading", "Background QThread", padding=16, spacing=16)
+        cpu_card = ModularCard("Parallel Execution & Auto Loop Controls", "Background QThread", padding=16, spacing=16)
 
         tiles = QHBoxLayout()
         tiles.setSpacing(12)
         self.perf_tile_max = TelemetryTile("Logical CPU Cores", str(self.max_system_cores))
         self.perf_tile_active = TelemetryTile("Allocated Cores", str(self.cpu_cores))
         self.perf_tile_auto = TelemetryTile("Auto Loop Cycles", "0")
+        self.perf_tile_throughput = TelemetryTile("Last Throughput", "-")
         tiles.addWidget(self.perf_tile_max)
         tiles.addWidget(self.perf_tile_active)
         tiles.addWidget(self.perf_tile_auto)
+        tiles.addWidget(self.perf_tile_throughput)
         cpu_card.body_layout.addLayout(tiles)
 
         slider_row = QHBoxLayout()
@@ -643,6 +812,21 @@ class MainWindow(QMainWindow):
         slider_row.addWidget(self.perf_cores_spin)
         cpu_card.body_layout.addLayout(slider_row)
 
+        auto_row = QHBoxLayout()
+        auto_row.setSpacing(12)
+        auto_limit_lbl = QLabel("Auto Mode Cycle Limit (0 = Unlimited):")
+        auto_limit_lbl.setObjectName("SectionHeader")
+        auto_row.addWidget(auto_limit_lbl)
+
+        self.auto_max_cycles_spin = QSpinBox()
+        self.auto_max_cycles_spin.setRange(0, 10_000)
+        self.auto_max_cycles_spin.setValue(self.auto_max_cycles)
+        self.auto_max_cycles_spin.setFixedWidth(120)
+        self.auto_max_cycles_spin.valueChanged.connect(self._on_auto_max_cycles_changed)
+        auto_row.addWidget(self.auto_max_cycles_spin)
+        auto_row.addStretch()
+        cpu_card.body_layout.addLayout(auto_row)
+
         preset_row = QHBoxLayout()
         preset_row.setSpacing(8)
         for p_lbl, p_val in (
@@ -659,7 +843,7 @@ class MainWindow(QMainWindow):
 
         arch_note = QLabel(
             "All sequence generation, virtual billion-row indexing, SQLite batch writes, database splitting, "
-            "and TXT/CSV exports execute inside isolated background QThread workers so the GUI never stalls."
+            "and TXT/CSV/JSONL exports execute inside isolated background QThread workers so the GUI never stalls."
         )
         arch_note.setObjectName("HeaderSubtitle")
         arch_note.setWordWrap(True)
@@ -676,14 +860,14 @@ class MainWindow(QMainWindow):
         layout.setSpacing(16)
 
         about_card = ModularCard(
-            "AlphaNumeric Pattern Series Generator",
-            "Developed by Chotu TPP",
+            APP_NAME,
+            f"v{APP_VERSION} · Developed by {APP_DEVELOPER}",
             padding=16,
             spacing=12,
         )
         desc = QLabel(
-            "High-speed mathematical series generator creating Knuth up-arrow formatted expressions "
-            "(up to 1,000,000,000 entries per batch) with sharded SQLite storage, automated continuous "
+            "High-speed mathematical series generator creating Knuth up-arrow or custom formatted expressions "
+            "(up to 1,000,000,000 entries per batch) with sharded SQLite storage, bounded automated continuous "
             "looping, persistent Mantra association, and crisp Windows 11 Fluent ergonomics."
         )
         desc.setWordWrap(True)
@@ -692,9 +876,9 @@ class MainWindow(QMainWindow):
 
         guide = QLabel(
             "Quick Guide:\n"
-            "• Generator View: Set Mantra/Doc Text, Starting Code (e.g. A1JAVRIP), and Entry Count, then click Generate Series.\n"
-            "• Database View: Inspect paginated batches, split large SQLite files into portable chunks, or backup/restore.\n"
-            "• Auto Mode: Chains Use Latest Sequence → Generate → Save cleanly in background worker threads."
+            "• Generator View: Choose Mantra/Doc Text, Starting Code (e.g. A1JAVRIP), Entry Count, and Expression Pattern.\n"
+            "• Database View: Search, filter, switch shards, inspect, or delete batches directly in-app.\n"
+            "• Auto Mode & Compute: Configure CPU cores, bounded Auto cycles, and monitor background throughput."
         )
         guide.setWordWrap(True)
         about_card.body_layout.addWidget(guide)
@@ -712,8 +896,19 @@ class MainWindow(QMainWindow):
         open_docs_btn.clicked.connect(self._open_full_docs_direct)
         btn_row.addWidget(open_docs_btn)
 
+        self.check_updates_btn = QPushButton("Check for Updates")
+        self.check_updates_btn.setMinimumHeight(36)
+        self.check_updates_btn.clicked.connect(self.check_for_updates)
+        btn_row.addWidget(self.check_updates_btn)
+
         btn_row.addStretch()
         about_card.body_layout.addLayout(btn_row)
+
+        self.update_status_lbl = QLabel(f"Installed version: v{APP_VERSION} (100% Offline Standalone)")
+        self.update_status_lbl.setObjectName("HeaderSubtitle")
+        self.update_status_lbl.setOpenExternalLinks(True)
+        about_card.body_layout.addWidget(self.update_status_lbl)
+
         layout.addWidget(about_card)
         layout.addStretch()
         return page
@@ -769,6 +964,7 @@ class MainWindow(QMainWindow):
         self.copy_btn.setIcon(render_svg_icon("copy", color=p["text_primary"], size=15))
         self.export_txt_btn.setIcon(render_svg_icon("export", color=p["text_primary"], size=15))
         self.export_csv_btn.setIcon(render_svg_icon("export", color=p["text_primary"], size=15))
+        self.export_jsonl_btn.setIcon(render_svg_icon("export", color=p["text_primary"], size=15))
         self.backup_btn.setIcon(render_svg_icon("save", color=p["text_primary"], size=15))
         self.import_btn.setIcon(render_svg_icon("upload", color=p["text_primary"], size=15))
 
@@ -871,6 +1067,35 @@ class MainWindow(QMainWindow):
     def _on_start_value_changed(self, text: str):
         self._update_preview()
 
+    def _on_template_preset_changed(self, index: int) -> None:
+        preset_data = self.template_combo.itemData(index)
+        if preset_data == "__custom__":
+            self.template_input.setReadOnly(False)
+            self.template_input.setFocus()
+        else:
+            self.template_input.blockSignals(True)
+            self.template_input.setText(str(preset_data))
+            self.template_input.setReadOnly(True)
+            self.template_input.blockSignals(False)
+            self._apply_expression_template(str(preset_data))
+
+    def _on_custom_template_edited(self, text: str) -> None:
+        if self.template_combo.currentData() == "__custom__":
+            self._apply_expression_template(text)
+
+    def _apply_expression_template(self, raw_template: str) -> None:
+        try:
+            valid = validate_expression_template(raw_template)
+        except ValueError as exc:
+            self.preview_text.setText(f"Invalid template: {exc}")
+            return
+
+        self.current_expression_template = valid
+        self.db_manager.set_setting("expression_template", valid)
+        model_tmpl = None if valid == DEFAULT_EXPRESSION_TEMPLATE else valid
+        self.table_model.set_template(model_tmpl)
+        self._update_preview()
+
     def _update_preview(self):
         val = self.start_input.text().strip()
         if not val:
@@ -880,7 +1105,12 @@ class MainWindow(QMainWindow):
         try:
             prefix, suffix = split_start_code(val)
             normalized_code = f"{prefix}{suffix}"
-            expr = format_expression(normalized_code)
+            tmpl = (
+                None
+                if self.current_expression_template == DEFAULT_EXPRESSION_TEMPLATE
+                else self.current_expression_template
+            )
+            expr = format_expression(normalized_code, template=tmpl)
             self.preview_text.setText(expr)
         except Exception as exc:
             self.preview_text.setText(f"Invalid code pattern: {exc}")
@@ -925,14 +1155,41 @@ class MainWindow(QMainWindow):
         self.results_badge.setText("Generating...")
         self.header_bar.header_state_badge.setText("Generating...")
         self.progress_bar.setVisible(True)
+        self.cancel_worker_btn.setVisible(True)
         self.progress_bar.setRange(0, count)
         self.progress_bar.setValue(0)
+        self._gen_started_at = time.perf_counter()
 
         self.generation_worker = GenerationWorker(start_val, count, num_cores=self.cpu_cores, parent=self)
         self.generation_worker.progress.connect(self._on_generation_progress)
         self.generation_worker.finished.connect(self._on_generation_finished)
         self.generation_worker.error.connect(self._on_generation_error)
         self.generation_worker.start()
+
+    def cancel_active_task(self) -> None:
+        """Cancel active background sequence generation or file export without blocking GUI."""
+        cancelled = False
+        if self.generation_worker and self.generation_worker.isRunning():
+            self.generation_worker.cancel()
+            self.generation_worker.wait(1000)
+            self.generate_btn.setEnabled(True)
+            self.save_btn.setEnabled(True)
+            cancelled = True
+        if self.export_worker and self.export_worker.isRunning():
+            self.export_worker.cancel()
+            self.export_worker.wait(1000)
+            self.export_txt_btn.setEnabled(True)
+            self.export_csv_btn.setEnabled(True)
+            self.export_jsonl_btn.setEnabled(True)
+            cancelled = True
+        if self.is_auto_running:
+            self.stop_auto()
+        if cancelled:
+            self.progress_bar.setVisible(False)
+            self.cancel_worker_btn.setVisible(False)
+            self.results_badge.setText("Cancelled")
+            self.header_bar.header_state_badge.setText("Cancelled")
+            self.status_bar.showMessage("Background operation cancelled cleanly.", 3000)
 
     def _on_generation_progress(self, current: int, total: int):
         self.progress_bar.setValue(current)
@@ -942,10 +1199,14 @@ class MainWindow(QMainWindow):
         self.generate_btn.setEnabled(True)
         self.save_btn.setEnabled(True)
         self.progress_bar.setVisible(False)
+        self.cancel_worker_btn.setVisible(False)
 
+        elapsed = max(0.001, time.perf_counter() - self._gen_started_at) if self._gen_started_at else 0.001
         self.table_model.set_codes(codes)
         total_count = self.table_model.totalRowCount()
         displayed_count = self.table_model.rowCount()
+        rate = int(total_count / elapsed)
+        self.perf_tile_throughput.set_value(f"{rate:,}/s")
 
         last_seq = self.table_model.get_last_sequence() or ""
         start_code = self.table_model.get_starting_code() or ""
@@ -1069,6 +1330,14 @@ class MainWindow(QMainWindow):
         if self.is_auto_running:
             self.auto_cycles_completed += 1
             self.perf_tile_auto.set_value(str(self.auto_cycles_completed))
+            if self.auto_max_cycles > 0 and self.auto_cycles_completed >= self.auto_max_cycles:
+                completed = self.auto_cycles_completed
+                self.stop_auto()
+                self.results_badge.setText(f"Auto Completed ({completed} cycles)")
+                self.status_bar.showMessage(
+                    f"Auto Mode finished target of {completed} cycle(s).", 5000
+                )
+                return
             self.results_badge.setText(f"Auto Cycle #{self.auto_cycles_completed} Saved (#{batch_id})")
             self.status_bar.showMessage(
                 f"Auto Mode: Completed Cycle #{self.auto_cycles_completed} (Saved Batch #{batch_id}). Continuing loop...",
@@ -1157,6 +1426,10 @@ class MainWindow(QMainWindow):
 
     def _on_perf_cores_slider_changed(self, value: int):
         self._apply_core_allocation(value)
+
+    def _on_auto_max_cycles_changed(self, value: int):
+        self.auto_max_cycles = max(0, int(value))
+        self.db_manager.set_setting("auto_max_cycles", str(self.auto_max_cycles))
 
     def open_cpu_cores_dialog(self):
         dialog = CpuCoresDialog(self.db_manager, current_cores=self.cpu_cores, parent=self)
@@ -1247,6 +1520,8 @@ class MainWindow(QMainWindow):
             self.export_worker.wait(1500)
         if self.db_stats_worker and self.db_stats_worker.isRunning():
             self.db_stats_worker.wait(1000)
+        if self.release_worker and self.release_worker.isRunning():
+            self.release_worker.wait(1000)
         super().closeEvent(event)
 
     # ------------------------------------------------------------------
@@ -1312,11 +1587,83 @@ class MainWindow(QMainWindow):
         except Exception:
             return False
 
+    def _get_embedded_target_db_manager(self) -> DatabaseManager:
+        if self._db_selected_path and self._db_selected_path != self.db_manager.db_path:
+            return DatabaseManager(db_path=self._db_selected_path, is_shard=True)
+        return self.db_manager
+
+    def _on_embedded_db_shard_changed(self, index: int) -> None:
+        self._db_selected_path = self.embedded_db_shard_combo.itemData(index)
+        self._db_current_page = 0
+        self._refresh_embedded_database_page()
+
+    def _on_embedded_db_filter_changed(self) -> None:
+        self._db_search_timer.stop()
+        self._db_current_page = 0
+        self._refresh_embedded_database_page()
+
+    def _on_embedded_db_prev(self) -> None:
+        if self._db_current_page > 0:
+            self._db_current_page -= 1
+            self._refresh_embedded_database_page()
+
+    def _on_embedded_db_next(self) -> None:
+        if self._db_current_page + 1 < self._db_total_pages:
+            self._db_current_page += 1
+            self._refresh_embedded_database_page()
+
+    def _get_embedded_selected_batch(self) -> Optional[Dict[str, Any]]:
+        sel = self.embedded_db_table.selectionModel().selectedRows()
+        if not sel:
+            return None
+        return self._embedded_db_model.get_batch_at(sel[0].row())
+
+    def _inspect_embedded_selected(self) -> None:
+        batch = self._get_embedded_selected_batch()
+        if not batch:
+            QMessageBox.information(self, "No Batch Selected", "Select a batch row to inspect.")
+            return
+        detail = BatchDetailWindow(batch, self._get_embedded_target_db_manager(), parent=self)
+        detail.exec()
+
+    def _load_embedded_selected(self) -> None:
+        batch = self._get_embedded_selected_batch()
+        if not batch:
+            QMessageBox.information(self, "No Batch Selected", "Select a batch row to load.")
+            return
+        if self.load_batch_by_id(batch["id"]):
+            self.nav_rail.select_item("generator")
+
+    def _delete_embedded_selected(self) -> None:
+        batch = self._get_embedded_selected_batch()
+        if not batch:
+            QMessageBox.information(self, "No Batch Selected", "Select a batch row to delete.")
+            return
+        confirm = QMessageBox.question(
+            self,
+            "Delete Batch",
+            f"Permanently delete Batch #{batch['id']} ({batch.get('starting_code', '')})?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if confirm != QMessageBox.StandardButton.Yes:
+            return
+        if self._get_embedded_target_db_manager().delete_batch(batch["id"]):
+            self._refresh_embedded_database_page()
+
     def _refresh_embedded_database_page(self) -> None:
         if self.db_stats_worker and self.db_stats_worker.isRunning():
             return
         self.db_page_badge.setText("Loading...")
-        self.db_stats_worker = DatabaseStatsWorker(self.db_manager, limit=12, parent=self)
+        self.db_stats_worker = DatabaseStatsWorker(
+            self.db_manager,
+            target_db_path=self._db_selected_path,
+            search_term=self.embedded_db_search.text(),
+            sort_by=self.embedded_db_sort.currentData() or "date_desc",
+            limit=self._db_page_size,
+            offset=self._db_current_page * self._db_page_size,
+            parent=self,
+        )
         self.db_stats_worker.finished.connect(self._on_embedded_db_stats_ready)
         self.db_stats_worker.error.connect(lambda err: self.db_page_badge.setText(f"Error: {err}"))
         self.db_stats_worker.start()
@@ -1324,12 +1671,51 @@ class MainWindow(QMainWindow):
     def _on_embedded_db_stats_ready(self, payload: Dict[str, Any]) -> None:
         stats = payload.get("stats", {})
         recent = payload.get("recent_batches", [])
-        self.db_tile_active_size.set_value(_fmt_size(stats.get("active_size_bytes", 0)))
+        filtered_count = payload.get("filtered_count", len(recent))
+
+        active_bytes = stats.get("active_size_bytes", 0)
+        self.db_tile_active_size.set_value(_fmt_size(active_bytes))
         self.db_tile_active_batches.set_value(f"{stats.get('active_batches', 0):,}")
         self.db_tile_chunks.set_value(f"{stats.get('chunk_count', 0):,}")
         self.db_tile_total_entries.set_value(f"{stats.get('active_entries', 0):,}")
+
+        # Update storage quota bar against configured Auto-Split MB limit
+        split_cfg = stats.get("split_cfg", {})
+        max_mb = max(1, int(split_cfg.get("chunk_max_mb", DatabaseManager.DEFAULT_CHUNK_MAX_MB)))
+        pct = min(100, int((active_bytes / (max_mb * 1024 * 1024)) * 100))
+        self.db_quota_bar.setValue(pct)
+        self.db_quota_bar.setFormat(f"{_fmt_size(active_bytes)} / {max_mb} MB chunk threshold ({pct}%)")
+
+        # Refresh shard dropdown without recursion
+        shards = stats.get("shards", [])
+        self.embedded_db_shard_combo.blockSignals(True)
+        prev_path = self._db_selected_path
+        self.embedded_db_shard_combo.clear()
+        self.embedded_db_shard_combo.addItem(f"Active Database ({_fmt_size(active_bytes)})", None)
+        sel_idx = 0
+        for s in shards:
+            if not s.get("exists"):
+                continue
+            label = f"Chunk #{s['id']}: #{s['min_batch_id']:,}–#{s['max_batch_id']:,} ({_fmt_size(s['file_size_bytes'])})"
+            self.embedded_db_shard_combo.addItem(label, s["resolved_path"])
+            if prev_path == s["resolved_path"]:
+                sel_idx = self.embedded_db_shard_combo.count() - 1
+        self.embedded_db_shard_combo.setCurrentIndex(sel_idx)
+        self.embedded_db_shard_combo.blockSignals(False)
+
+        self._db_total_batches = filtered_count
+        self._db_total_pages = max(1, (filtered_count + self._db_page_size - 1) // self._db_page_size)
+        if self._db_current_page >= self._db_total_pages:
+            self._db_current_page = self._db_total_pages - 1
+
+        self.db_page_lbl.setText(
+            f"Page {self._db_current_page + 1} of {self._db_total_pages} ({filtered_count:,} matches)"
+        )
+        self.db_prev_btn.setEnabled(self._db_current_page > 0)
+        self.db_next_btn.setEnabled(self._db_current_page + 1 < self._db_total_pages)
+
         self._embedded_db_model.set_batches(recent)
-        self.db_page_badge.setText(f"{len(recent)} recent shown")
+        self.db_page_badge.setText(f"{len(recent)} shown")
 
     def _on_embedded_batch_double_clicked(self, index: QModelIndex) -> None:
         batch = self._embedded_db_model.get_batch_at(index.row())
@@ -1362,7 +1748,50 @@ class MainWindow(QMainWindow):
         txt = self.embedded_notes_editor.toPlainText()
         self.db_manager.save_notes(txt)
         self.notes_page_badge.setText("Saved to DB")
+        if self.notes_window is not None and not self.notes_window._is_modified:
+            self.notes_window._load_saved_notes()
         self.status_bar.showMessage("Workspace notes saved to SQLite database.", 3000)
+
+    def _export_embedded_notes(self) -> None:
+        default_name = f"workspace_notes_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"
+        file_path, _ = QFileDialog.getSaveFileName(
+            self, "Export Notes to TXT", default_name, "Text Files (*.txt);;All Files (*.*)"
+        )
+        if not file_path:
+            return
+        try:
+            with open(file_path, "w", encoding="utf-8") as f:
+                f.write(self.embedded_notes_editor.toPlainText())
+            QMessageBox.information(self, "Notes Exported", f"Notes saved to:\n{file_path}")
+        except Exception as exc:
+            QMessageBox.critical(self, "Export Failed", f"Could not write notes file:\n{exc}")
+
+    def check_for_updates(self) -> None:
+        """Check GitHub Releases asynchronously without blocking the UI thread."""
+        if self.release_worker and self.release_worker.isRunning():
+            return
+        self.check_updates_btn.setEnabled(False)
+        self.update_status_lbl.setText("Checking GitHub Releases...")
+        self.release_worker = ReleaseCheckWorker(APP_VERSION, RELEASES_API_URL, parent=self)
+        self.release_worker.finished.connect(self._on_release_check_finished)
+        self.release_worker.error.connect(self._on_release_check_error)
+        self.release_worker.start()
+
+    def _on_release_check_finished(self, info: Dict[str, Any]) -> None:
+        self.check_updates_btn.setEnabled(True)
+        latest = info.get("latest_tag") or f"v{APP_VERSION}"
+        url = info.get("html_url", "")
+        if info.get("update_available"):
+            link_part = f' — <a href="{url}">Download {latest}</a>' if url else ""
+            self.update_status_lbl.setText(f"New update available: {latest} (Installed: v{APP_VERSION}){link_part}")
+        else:
+            self.update_status_lbl.setText(f"You are running the latest version (v{APP_VERSION}).")
+
+    def _on_release_check_error(self, err_msg: str) -> None:
+        self.check_updates_btn.setEnabled(True)
+        self.update_status_lbl.setText(
+            f"Update check unavailable (offline or network unreachable): {err_msg}"
+        )
 
     def open_database_viewer(self):
         db_win = DatabaseWindow(self.db_manager, parent=self)
@@ -1495,7 +1924,9 @@ class MainWindow(QMainWindow):
 
         self.export_txt_btn.setEnabled(False)
         self.export_csv_btn.setEnabled(False)
+        self.export_jsonl_btn.setEnabled(False)
         self.progress_bar.setVisible(True)
+        self.cancel_worker_btn.setVisible(True)
         self.progress_bar.setRange(0, max(1, total))
         self.progress_bar.setValue(0)
         self.results_badge.setText(f"Exporting {fmt.upper()}...")
@@ -1519,7 +1950,9 @@ class MainWindow(QMainWindow):
     def _on_export_finished(self, written: int, file_path: str, fmt: str) -> None:
         self.export_txt_btn.setEnabled(True)
         self.export_csv_btn.setEnabled(True)
+        self.export_jsonl_btn.setEnabled(True)
         self.progress_bar.setVisible(False)
+        self.cancel_worker_btn.setVisible(False)
         self.results_badge.setText(f"Exported {written:,} rows")
         QMessageBox.information(
             self,
@@ -1530,7 +1963,9 @@ class MainWindow(QMainWindow):
     def _on_export_error(self, err_msg: str) -> None:
         self.export_txt_btn.setEnabled(True)
         self.export_csv_btn.setEnabled(True)
+        self.export_jsonl_btn.setEnabled(True)
         self.progress_bar.setVisible(False)
+        self.cancel_worker_btn.setVisible(False)
         self.results_badge.setText("Export failed")
         QMessageBox.critical(self, "Export Failed", f"Could not export file:\n{err_msg}")
 
@@ -1563,3 +1998,18 @@ class MainWindow(QMainWindow):
         if not file_path:
             return
         self._start_background_export(file_path, fmt="csv")
+
+    def export_jsonl(self):
+        total = self.table_model.totalRowCount()
+        if total == 0:
+            QMessageBox.information(self, "Nothing to Export", "Generate a series first.")
+            return
+
+        start_val = self.table_model.get_starting_code() or "series"
+        default_name = f"series_{start_val}_{total}_entries.jsonl"
+        file_path, _ = QFileDialog.getSaveFileName(
+            self, "Export Series to JSONL", default_name, "JSON Lines (*.jsonl);;All Files (*.*)"
+        )
+        if not file_path:
+            return
+        self._start_background_export(file_path, fmt="jsonl")
