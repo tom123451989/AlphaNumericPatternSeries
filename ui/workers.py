@@ -522,3 +522,142 @@ class ReleaseCheckWorker(QThread):
         except Exception as exc:
             self.error.emit(str(exc))
 
+
+class CloudBackupWorker(QThread):
+    """
+    Background worker that writes a consistent SQLite backup (and optional chunks/ shards)
+    into a synced cloud folder (OneDrive, Google Drive, Dropbox, iCloud, Box, etc.).
+    """
+
+    progress = Signal(int, str)
+    finished = Signal(dict)  # {"dest_file": str, "size_bytes": int, "chunks_copied": int}
+    error = Signal(str)
+
+    def __init__(
+        self,
+        db_manager: DatabaseManager,
+        dest_file: str,
+        include_chunks: bool = True,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.db_manager = db_manager
+        self.dest_file = dest_file
+        self.include_chunks = include_chunks
+
+    def run(self):
+        import os
+
+        try:
+            self.progress.emit(10, "Creating transactional SQLite backup in cloud folder...")
+            self.db_manager.backup_database(self.dest_file)
+            size_bytes = os.path.getsize(self.dest_file) if os.path.isfile(self.dest_file) else 0
+            chunks_copied = 0
+
+            if self.include_chunks:
+                shards = self.db_manager.get_shards()
+                existing_shards = [s for s in shards if s.get("exists")]
+                if existing_shards:
+                    cloud_chunks_dir = os.path.join(os.path.dirname(self.dest_file), "chunks")
+                    os.makedirs(cloud_chunks_dir, exist_ok=True)
+                    total_s = len(existing_shards)
+                    for idx, shard in enumerate(existing_shards, 1):
+                        src_path = shard["resolved_path"]
+                        dest_chunk = os.path.join(cloud_chunks_dir, os.path.basename(src_path))
+                        shard_mgr = DatabaseManager(db_path=src_path, is_shard=True)
+                        shard_mgr.backup_database(dest_chunk)
+                        chunks_copied += 1
+                        pct = 35 + int((idx / total_s) * 60)
+                        self.progress.emit(pct, f"Backing up chunk {idx}/{total_s} to cloud...")
+
+            self.progress.emit(100, "Cloud backup complete!")
+            self.finished.emit({
+                "dest_file": self.dest_file,
+                "size_bytes": size_bytes,
+                "chunks_copied": chunks_copied,
+            })
+        except Exception as exc:
+            self.error.emit(str(exc))
+
+
+class CloudDownloadWorker(QThread):
+    """
+    Background worker that downloads a cloud-shared database backup
+    (Dropbox, Google Drive, OneDrive, or direct HTTPS URL) and validates its SQLite schema.
+    """
+
+    progress = Signal(int, int)       # (downloaded_bytes, total_bytes_or_0)
+    finished = Signal(str, dict)      # (temp_file_path, validation_info)
+    error = Signal(str)
+
+    def __init__(self, share_url: str, parent=None):
+        super().__init__(parent)
+        self.share_url = share_url
+        self._is_cancelled = False
+
+    def cancel(self):
+        self._is_cancelled = True
+
+    def run(self):
+        import os
+        import tempfile
+        import urllib.request
+        from core.cloud_sync import normalize_cloud_download_url
+
+        temp_path = ""
+        try:
+            download_url = normalize_cloud_download_url(self.share_url)
+            req = urllib.request.Request(
+                download_url,
+                headers={"User-Agent": "AlphaNumericPatternSeries/2.0"},
+            )
+            fd, temp_path = tempfile.mkstemp(prefix="anps_cloud_import_", suffix=".sqlite3")
+            os.close(fd)
+
+            downloaded = 0
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                total_hdr = resp.headers.get("Content-Length")
+                total_bytes = int(total_hdr) if total_hdr and total_hdr.isdigit() else 0
+                first_chunk = resp.read(65_536)
+                if not first_chunk:
+                    raise ValueError("Downloaded file was empty (0 bytes).")
+                if not first_chunk.startswith(b"SQLite format 3\x00"):
+                    raise ValueError(
+                        "The URL did not return a direct SQLite database file "
+                        "(the link may require sign-in or point to an HTML preview page). "
+                        "Make sure the link is shared publicly or import from your synced desktop folder."
+                    )
+
+                with open(temp_path, "wb") as out:
+                    out.write(first_chunk)
+                    downloaded += len(first_chunk)
+                    self.progress.emit(downloaded, total_bytes)
+                    while not self._is_cancelled:
+                        buf = resp.read(65_536)
+                        if not buf:
+                            break
+                        out.write(buf)
+                        downloaded += len(buf)
+                        self.progress.emit(downloaded, total_bytes)
+
+            if self._is_cancelled:
+                if temp_path and os.path.isfile(temp_path):
+                    os.remove(temp_path)
+                return
+
+            is_valid, err_msg, info = DatabaseManager.validate_database_file(temp_path)
+            if not is_valid:
+                if temp_path and os.path.isfile(temp_path):
+                    os.remove(temp_path)
+                raise ValueError(err_msg)
+
+            self.finished.emit(temp_path, info)
+        except Exception as exc:
+            try:
+                if temp_path and os.path.isfile(temp_path):
+                    os.remove(temp_path)
+            except Exception:
+                pass
+            self.error.emit(str(exc))
+
+

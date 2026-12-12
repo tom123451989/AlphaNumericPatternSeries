@@ -11,6 +11,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 
+from core.version import APP_NAME, APP_USER_MODEL_ID
 from database.database_manager import DatabaseManager
 from ui.main_window import MainWindow
 
@@ -28,23 +29,18 @@ def get_asset_path(filename: str) -> str:
 
 
 def main():
-    # Set Windows App ID for taskbar grouping during python development.
-    # When packaged as a standalone executable (sys.frozen is True), setting an explicit
-    # AppUserModelID that is not registered with an installed Start Menu shortcut causes
-    # the Windows Taskbar right-click Jump List header to display a generic blank document icon.
-    # Leaving it unset when frozen allows Windows to query AlphaNumericPatternSeries.exe directly
-    # and extract its embedded PE icon resource for the Jump List and taskbar pinning.
-    if not getattr(sys, "frozen", False):
+    # Register consistent Windows AppUserModelID matching our Start Menu & Desktop
+    # shortcut AppUserModelID so Windows 11 taskbar grouping and icon lookup stay reliable.
+    if sys.platform == "win32":
         try:
             import ctypes
-            myappid = "alphanumeric.pattern.series.generator.v1"
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(myappid)
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
         except Exception:
             pass
 
     app = QApplication(sys.argv)
-    app.setApplicationName("AlphaNumeric Pattern Series Generator")
-    app.setApplicationDisplayName("AlphaNumeric Pattern Series Generator")
+    app.setApplicationName(APP_NAME)
+    app.setApplicationDisplayName(APP_NAME)
     app.setOrganizationName("AlphaNumericPatternSeries")
 
     # Load application icon

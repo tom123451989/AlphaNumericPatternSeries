@@ -1,7 +1,10 @@
 # Build & Packaging Artifacts
 build/
+build_release/
 dist/
-*.spec
+dist_onedir/
+release/
+build_release/*.spec
 *.exe
 *.zip
 *.deb

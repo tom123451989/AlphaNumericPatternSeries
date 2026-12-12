@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
 from database.database_manager import DatabaseManager
 from ui.table_models import BatchSummaryTableModel
 from ui.batch_detail_window import BatchDetailWindow
+from ui.cloud_sync_dialog import CloudSyncDialog
 from ui.db_chunks_dialog import DbChunksDialog, _fmt_size
 from ui.fluent_widgets import StatusBadge
 from ui.import_dialog import ImportDatabaseDialog
@@ -120,6 +121,11 @@ class DatabaseWindow(QDialog):
         self.import_btn.setToolTip("Import or restore database batches from a user-specified file")
         self.import_btn.clicked.connect(self._import_database)
         header_layout.addWidget(self.import_btn)
+
+        self.cloud_btn = QPushButton("Cloud Sync...")
+        self.cloud_btn.setToolTip("Back up or import database via OneDrive, Google Drive, Dropbox, or Share URL")
+        self.cloud_btn.clicked.connect(self._open_cloud_sync)
+        header_layout.addWidget(self.cloud_btn)
 
         self.batch_count_badge = StatusBadge("0 batches")
         header_layout.addWidget(self.batch_count_badge)
@@ -343,6 +349,13 @@ class DatabaseWindow(QDialog):
     def _open_chunks_dialog(self):
         dlg = DbChunksDialog(self.root_db_manager, parent=self)
         if dlg.exec() == QDialog.DialogCode.Accepted or dlg.split_performed:
+            self._current_shard_id = None
+            self.refresh_batches(reload_shards=True)
+
+    def _open_cloud_sync(self):
+        dlg = CloudSyncDialog(self.root_db_manager, parent=self)
+        dlg.exec()
+        if dlg.import_performed:
             self._current_shard_id = None
             self.refresh_batches(reload_shards=True)
 

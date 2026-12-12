@@ -54,6 +54,7 @@ from core.version import APP_DEVELOPER, APP_NAME, APP_VERSION, RELEASES_API_URL
 from database.database_manager import DatabaseManager
 from ui.about_dialog import AboutDialog, DocumentationDialog, resolve_asset_file
 from ui.batch_detail_window import BatchDetailWindow
+from ui.cloud_sync_dialog import CloudSyncDialog
 from ui.cpu_cores_dialog import CpuCoresDialog
 from ui.database_window import DatabaseWindow
 from ui.db_chunks_dialog import DbChunksDialog, _fmt_size
@@ -64,6 +65,7 @@ from ui.notes_window import NotesWindow
 from ui.styles import apply_windows_titlebar_theme, get_palette, get_stylesheet
 from ui.table_models import BatchSummaryTableModel, SpreadsheetTableModel
 from ui.workers import (
+    CloudBackupWorker,
     DatabaseSaveWorker,
     DatabaseStatsWorker,
     GenerationWorker,
@@ -95,8 +97,10 @@ class MainWindow(QMainWindow):
         self.export_worker: Optional[SeriesExportWorker] = None
         self.db_stats_worker: Optional[DatabaseStatsWorker] = None
         self.release_worker: Optional[ReleaseCheckWorker] = None
+        self.cloud_backup_worker: Optional[CloudBackupWorker] = None
         self.notes_window: Optional[NotesWindow] = None
         self._gen_started_at: float = 0.0
+        self._last_cloud_mirror_time: float = 0.0
 
         # Embedded database browser state
         self._db_page_size: int = 25
@@ -480,6 +484,12 @@ class MainWindow(QMainWindow):
         self.backup_btn.setToolTip("Back up the database to a user-specified folder or drive")
         self.backup_btn.clicked.connect(self.backup_database)
         tools_row.addWidget(self.backup_btn)
+
+        self.cloud_sync_btn = QPushButton("Cloud Sync...")
+        self.cloud_sync_btn.setMinimumHeight(34)
+        self.cloud_sync_btn.setToolTip("Back up or import database via OneDrive, Google Drive, Dropbox, or Share URL")
+        self.cloud_sync_btn.clicked.connect(self.open_cloud_sync_dialog)
+        tools_row.addWidget(self.cloud_sync_btn)
         tools_row.addStretch()
 
         formula_card.body_layout.addLayout(tools_row)
@@ -621,6 +631,12 @@ class MainWindow(QMainWindow):
         imp_btn.setMinimumHeight(34)
         imp_btn.clicked.connect(self.import_database)
         actions_row.addWidget(imp_btn)
+
+        cloud_btn = QPushButton("Cloud Backup / Import...")
+        cloud_btn.setMinimumHeight(34)
+        cloud_btn.setToolTip("Sync database backups with OneDrive, Google Drive, Dropbox, or share URL")
+        cloud_btn.clicked.connect(self.open_cloud_sync_dialog)
+        actions_row.addWidget(cloud_btn)
 
         refresh_btn = QPushButton("Refresh")
         refresh_btn.setMinimumHeight(34)
@@ -1326,6 +1342,7 @@ class MainWindow(QMainWindow):
         self.results_badge.setText(f"Saved #{batch_id}")
         self.header_bar.header_state_badge.setText(f"Saved #{batch_id}")
         self.play_save_completion_sound()
+        self._maybe_auto_mirror_to_cloud()
 
         if self.is_auto_running:
             self.auto_cycles_completed += 1
@@ -1522,6 +1539,8 @@ class MainWindow(QMainWindow):
             self.db_stats_worker.wait(1000)
         if self.release_worker and self.release_worker.isRunning():
             self.release_worker.wait(1000)
+        if self.cloud_backup_worker and self.cloud_backup_worker.isRunning():
+            self.cloud_backup_worker.wait(2000)
         super().closeEvent(event)
 
     # ------------------------------------------------------------------
@@ -1797,6 +1816,50 @@ class MainWindow(QMainWindow):
         db_win = DatabaseWindow(self.db_manager, parent=self)
         db_win.batch_loaded.connect(self.load_batch_by_id)
         db_win.exec()
+
+    def open_cloud_sync_dialog(self):
+        """
+        Open Cloud Backup & Import dialog (OneDrive, Google Drive, Dropbox, Share URL).
+        """
+        dlg = CloudSyncDialog(self.db_manager, parent=self)
+        dlg.exec()
+        if dlg.import_performed:
+            saved_mantra = self.db_manager.get_setting("mantra_text", default="")
+            self.mantra_input.setText(saved_mantra)
+            self._refresh_embedded_database_page()
+            self._load_existing_database_state()
+
+    def _maybe_auto_mirror_to_cloud(self) -> None:
+        """
+        Quietly mirror the active database to the user's configured cloud folder
+        when auto-backup is enabled (throttled in rapid Auto Mode loops).
+        """
+        try:
+            if self.db_manager.get_setting("cloud_auto_backup", default="0") != "1":
+                return
+            cloud_folder = self.db_manager.get_setting("cloud_backup_folder", default="").strip()
+            if not cloud_folder:
+                return
+            now = time.monotonic()
+            if self.is_auto_running and (now - self._last_cloud_mirror_time < 10.0):
+                return
+            if self.cloud_backup_worker and self.cloud_backup_worker.isRunning():
+                return
+            os.makedirs(cloud_folder, exist_ok=True)
+            dest_file = os.path.join(cloud_folder, "series_database_latest_cloud_mirror.sqlite3")
+            self._last_cloud_mirror_time = now
+            self.cloud_backup_worker = CloudBackupWorker(
+                db_manager=self.db_manager,
+                dest_file=dest_file,
+                include_chunks=False,
+                parent=self,
+            )
+            self.cloud_backup_worker.finished.connect(
+                lambda _res: self.status_db_path.setText(f"Cloud synced: {os.path.basename(cloud_folder)}")
+            )
+            self.cloud_backup_worker.start()
+        except Exception:
+            pass
 
     def backup_database(self):
         default_name = f"series_database_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.sqlite3"

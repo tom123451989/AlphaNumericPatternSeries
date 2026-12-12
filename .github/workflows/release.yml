@@ -45,7 +45,7 @@ jobs:
         run: |
           python -c "import zipfile; zf=zipfile.ZipFile('dist/AlphaNumericPatternSeries_Portable_Win64.zip','w',zipfile.ZIP_DEFLATED,compresslevel=6); zf.write('dist/AlphaNumericPatternSeries.exe','AlphaNumericPatternSeries.exe'); zf.write('README.md','README.md'); zf.close()"
 
-      - name: Install Inno Setup if missing & compile Windows Setup EXE
+      - name: Install Inno Setup if missing & build Windows 11 Custom Installer
         shell: powershell
         run: |
           $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
@@ -59,16 +59,15 @@ jobs:
           }
           if (-not $iscc) {
             choco install innosetup -y --no-progress
-            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           }
-          & $iscc installer.iss
+          python build_release.py
 
       - name: Upload Windows Release Assets
         uses: actions/upload-artifact@v4
         with:
           name: windows-installers
           path: |
-            dist/AlphaNumericPatternSeries_Setup.exe
+            release/AlphaNumericPatternSeries_Setup.exe
             dist/AlphaNumericPatternSeries_Portable_Win64.zip
             dist/AlphaNumericPatternSeries.exe
 
