@@ -9,10 +9,19 @@ copy-to-clipboard formatting, and batch inspection.
 
 from typing import Any, Dict, Generator, List, Optional, Tuple
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QRect, Qt
-from PySide6.QtGui import QColor, QFont, QPainter, QPen
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import QStyledItemDelegate, QStyleOptionViewItem
 from core.expression_formatter import format_expression
+from core.sequence_generator import format_scale_label, format_scientific
 from ui.styles import DEFAULT_ACCENT, get_palette
+
+
+def _format_vertical_row_num(num: int) -> str:
+    """Keep row gutter compact for astronomical indices (e.g. 1.0e+121) while preserving uniqueness."""
+    if num < 10**15:
+        return str(num)
+    s = str(num)
+    return f"{format_scientific(num)} (…{s[-4:]})"
 
 
 class SequenceCellDelegate(QStyledItemDelegate):
@@ -45,10 +54,14 @@ class SequenceCellDelegate(QStyledItemDelegate):
             painter.fillRect(option.rect, QColor(self._palette["table_select_bg"]))
 
         text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
+        fm = QFontMetrics(self._mono_font)
+        max_pill_w = max(40, option.rect.width() - 12)
+        desired_w = fm.horizontalAdvance(text) + 22
+        pill_w = min(max_pill_w, max(44, desired_w))
         pill_rect = QRect(
             option.rect.x() + 6,
             option.rect.y() + 4,
-            max(40, min(option.rect.width() - 12, len(text) * 9 + 22)),
+            pill_w,
             max(18, option.rect.height() - 8),
         )
         pill_bg = (
@@ -69,10 +82,11 @@ class SequenceCellDelegate(QStyledItemDelegate):
         painter.setPen(
             QColor("#FFFFFF") if is_selected else QColor(self._palette["accent_primary"])
         )
+        elided = fm.elidedText(text, Qt.TextElideMode.ElideMiddle, max(16, pill_w - 12))
         painter.drawText(
             pill_rect,
             Qt.AlignmentFlag.AlignCenter,
-            text,
+            elided,
         )
         painter.restore()
 
@@ -158,8 +172,9 @@ class SpreadsheetTableModel(QAbstractTableModel):
                 if 0 <= section < len(self.HEADERS):
                     return self.HEADERS[section]
             elif orientation == Qt.Orientation.Vertical:
-                # Displays actual 1-based entry number in descending order (e.g., 1000, 999.. for 1000 entries)
-                return str(self._total_entries - section)
+                return _format_vertical_row_num(self._total_entries - section)
+        elif role == Qt.ItemDataRole.ToolTipRole and orientation == Qt.Orientation.Vertical:
+            return f"{self._total_entries - section:,}"
         elif role == Qt.ItemDataRole.TextAlignmentRole:
             if orientation == Qt.Orientation.Horizontal:
                 return Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
@@ -373,11 +388,16 @@ class BatchSummaryTableModel(QAbstractTableModel):
             elif col == 3:
                 return batch.get("mantra_text", "")
             elif col == 4:
-                return f"{batch.get('requested_entries', 0):,}"
+                cnt = int(batch.get("requested_entries", 0) or 0)
+                return format_scale_label(cnt) if cnt >= 10**15 else f"{cnt:,}"
             elif col == 5:
                 return batch.get("first_sequence", "")
             elif col == 6:
                 return batch.get("last_sequence", "")
+
+        elif role == Qt.ItemDataRole.ToolTipRole and col == 4:
+            cnt = int(batch.get("requested_entries", 0) or 0)
+            return f"{cnt:,}"
 
         elif role == Qt.ItemDataRole.TextAlignmentRole:
             if col in (0, 4):
@@ -466,9 +486,9 @@ class DatabaseEntriesTableModel(QAbstractTableModel):
                     return self.HEADERS[section]
             elif orientation == Qt.Orientation.Vertical:
                 if self._virtual_mode:
-                    return str(self._v_offset + section + 1)
+                    return _format_vertical_row_num(self._v_offset + section + 1)
                 if 0 <= section < len(self.entries):
-                    return str(self.entries[section].get("entry_number", section + 1))
+                    return _format_vertical_row_num(int(self.entries[section].get("entry_number", section + 1)))
                 return str(section + 1)
         elif role == Qt.ItemDataRole.TextAlignmentRole:
             if orientation == Qt.Orientation.Horizontal:

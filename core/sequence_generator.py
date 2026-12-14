@@ -12,6 +12,9 @@ from typing import Generator, List, Optional, Tuple
 import re
 import sys
 
+if hasattr(sys, "set_int_max_str_digits") and sys.get_int_max_str_digits() < 20_000:
+    sys.set_int_max_str_digits(20_000)
+
 # Unlimited capacity (arbitrary-precision Python integers; None denotes no upper cap).
 MAX_ENTRIES_LIMIT: Optional[int] = None
 
@@ -34,10 +37,34 @@ _SCALE_NAMES: Tuple[Tuple[int, str], ...] = (
 )
 
 
+def format_scientific(count: int) -> str:
+    """Format an arbitrary-precision positive integer in compact scientific notation (e.g. '1.00e+121')."""
+    s = str(int(count))
+    if len(s) <= 3:
+        return s
+    exp = len(s) - 1
+    sig3 = (s + "00")[:3]
+    return f"{sig3[0]}.{sig3[1:]}e+{exp}"
+
+
+def format_exact_scientific(count: int) -> str:
+    """Lossless scientific notation preserving every non-zero significant digit (e.g. '1.0e+121')."""
+    s = str(int(count))
+    if len(s) <= 6:
+        return s
+    exp = len(s) - 1
+    mant = s.rstrip("0")
+    frac = mant[1:] if len(mant) > 1 else "0"
+    return f"{mant[0]}.{frac}e+{exp}"
+
+
 def format_scale_label(count: int) -> str:
-    """Return a concise human-readable scale badge for large counts (e.g. '1 Trillion')."""
+    """Return a concise human-readable scale badge for large counts (e.g. '1 Trillion', '1.00e+121')."""
+    count = int(count)
     if count < 1_000_000:
         return f"{count:,}"
+    if count >= 10**36:
+        return format_scientific(count)
     for threshold, name in _SCALE_NAMES:
         if count >= threshold:
             whole, rem = divmod(count, threshold)
@@ -51,8 +78,8 @@ def format_scale_label(count: int) -> str:
 def parse_large_count(raw: str) -> int:
     """
     Parse an arbitrary-precision positive integer count from digits, commas,
-    scientific notation (e.g. '1e12'), or scale shorthands ('1K', '10M', '1B',
-    '1T', '100T', '1Q', '1Qi', '1Sx').
+    scientific notation (e.g. '1e12', '1.0e+121'), or scale shorthands ('1K', '10M',
+    '1B', '1T', '100T', '1Q', '1Qi', '1Sx').
     """
     txt = (raw or "").strip().replace(",", "").replace("_", "").replace(" ", "")
     if not txt:
@@ -74,7 +101,7 @@ def parse_large_count(raw: str) -> int:
     )
     for sfx, mult in suffix_map:
         if lower.endswith(sfx):
-            num_part = lower[: -len(sfx)]
+            num_part = lower[: -len(sfx)].lstrip("+")
             if not num_part:
                 raise ValueError(f"Invalid shorthand count: '{raw}'")
             if "." in num_part:
@@ -90,12 +117,13 @@ def parse_large_count(raw: str) -> int:
                 raise ValueError("Number of entries must be at least 1.")
             return val
 
-    # Handle exact scientific integer notation like 1e12, 2.5e15, 1e30 without float precision loss
+    # Handle exact scientific integer notation like 1e12, 2.5e15, 1.0e+121 without float precision loss
     if "e" in lower:
         parts = lower.split("e")
         if len(parts) != 2:
             raise ValueError(f"Invalid scientific notation: '{raw}'")
-        mantissa_str, exp_str = parts
+        mantissa_str = parts[0].lstrip("+")
+        exp_str = parts[1]
         exp = int(exp_str)
         if exp < 0 or exp > 10000:
             raise ValueError("Exponent must be between 0 and 10000.")
@@ -110,6 +138,8 @@ def parse_large_count(raw: str) -> int:
             else:
                 val = int(digits) // (10 ** (-shift))
         else:
+            if not mantissa_str.isdigit():
+                raise ValueError(f"Invalid scientific number: '{raw}'")
             val = int(mantissa_str) * (10 ** exp)
         if val < 1:
             raise ValueError("Number of entries must be at least 1.")

@@ -13,19 +13,24 @@ from datetime import datetime
 from typing import Any, Callable, Dict, Generator, Iterable, List, Optional, Tuple
 
 
+if hasattr(sys, "set_int_max_str_digits") and sys.get_int_max_str_digits() < 20_000:
+    sys.set_int_max_str_digits(20_000)
+
 _SQLITE_INT64_MAX = 9_223_372_036_854_775_807
 
 
 def _encode_db_count(value: int):
-    """Store arbitrary Python int natively if 64-bit signed, else lossless decimal text."""
+    """Store arbitrary Python int natively if 64-bit signed, else non-coercible 'BIGINT:...' text."""
     iv = int(value)
-    return iv if -_SQLITE_INT64_MAX - 1 <= iv <= _SQLITE_INT64_MAX else str(iv)
+    return iv if -_SQLITE_INT64_MAX - 1 <= iv <= _SQLITE_INT64_MAX else f"BIGINT:{iv}"
 
 
 def _decode_db_count(value: Any) -> int:
-    """Decode SQLite INTEGER or decimal text count back into arbitrary-precision Python int."""
+    """Decode SQLite INTEGER or 'BIGINT:...' text back into exact arbitrary-precision Python int."""
     if value is None or value == "":
         return 0
+    if isinstance(value, str) and value.startswith("BIGINT:"):
+        return int(value[7:])
     return int(value)
 
 

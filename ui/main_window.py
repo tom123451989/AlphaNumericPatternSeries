@@ -526,6 +526,7 @@ class MainWindow(QMainWindow):
         tiles_row1.setSpacing(8)
         self.tile_entries = TelemetryTile("Generated", "0")
         self.tile_latest = TelemetryTile("Latest Code", "None")
+        self.tile_latest.value_lbl.setWordWrap(True)
         tiles_row1.addWidget(self.tile_entries)
         tiles_row1.addWidget(self.tile_latest)
         formula_card.body_layout.addLayout(tiles_row1)
@@ -1395,7 +1396,10 @@ class MainWindow(QMainWindow):
 
         self.header_bar.header_state_badge.setText(f"{scale_disp} Entries")
         self.tile_entries.set_value(scale_disp)
-        self.tile_latest.set_value(last_seq or "None")
+        self.tile_latest.set_value(
+            (last_seq[:14] + "…" + last_seq[-10:]) if len(last_seq) > 28 else (last_seq or "None")
+        )
+        self.tile_latest.value_lbl.setToolTip(last_seq or "")
 
         self.status_start.setText(f"Start: {start_code}")
         self.status_last.setText(f"Last: {last_seq}")
@@ -1815,12 +1819,19 @@ class MainWindow(QMainWindow):
 
         self.current_batch_saved_id = batch_id
         total_entries = batch["requested_entries"]
+        scale_disp = format_scale_label(total_entries)
+        last_seq = batch["last_sequence"]
 
-        self.tile_entries.set_value(f"{total_entries:,}")
-        self.tile_latest.set_value(batch["last_sequence"])
-        self.status_count.setText(f"Entries: {total_entries:,}")
+        self.tile_entries.set_value(scale_disp)
+        self.tile_latest.set_value(
+            (last_seq[:14] + "…" + last_seq[-10:]) if len(last_seq) > 28 else last_seq
+        )
+        self.tile_latest.value_lbl.setToolTip(last_seq)
+        self.status_count.setText(f"Entries: {scale_disp}")
         self.status_start.setText(f"Start: {batch['starting_code']}")
-        self.status_last.setText(f"Last: {batch['last_sequence']}")
+        self.status_last.setText(
+            f"Last: {(last_seq[:18] + '…') if len(last_seq) > 24 else last_seq}"
+        )
         self.status_saved.setText(f"Save Status: Saved (Batch #{batch_id})")
         self.results_badge.setText(f"Loaded Batch #{batch_id}")
         self.header_bar.header_state_badge.setText(f"Loaded #{batch_id}")
@@ -1949,7 +1960,7 @@ class MainWindow(QMainWindow):
         self.db_tile_active_size.set_value(_fmt_size(active_bytes))
         self.db_tile_active_batches.set_value(f"{stats.get('active_batches', 0):,}")
         self.db_tile_chunks.set_value(f"{stats.get('chunk_count', 0):,}")
-        self.db_tile_total_entries.set_value(f"{stats.get('active_entries', 0):,}")
+        self.db_tile_total_entries.set_value(format_scale_label(stats.get("active_entries", 0)))
 
         # Update storage quota bar against configured Auto-Split MB limit
         split_cfg = stats.get("split_cfg", {})

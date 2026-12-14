@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from core.sequence_generator import format_scale_label
 from database.database_manager import DatabaseManager
 from ui.table_models import BatchSummaryTableModel
 from ui.batch_detail_window import BatchDetailWindow
@@ -524,7 +525,7 @@ class DatabaseWindow(QDialog):
             "Confirm Batch Deletion",
             f"Are you sure you want to permanently delete Batch #{batch_id}?\n\n"
             f"Starting Value: {batch['starting_code']}\n"
-            f"Total Entries: {batch['requested_entries']:,}\n\n"
+            f"Total Entries: {format_scale_label(batch['requested_entries'])}\n\n"
             "This will delete the batch record and all associated generated entries.\n"
             "This action cannot be undone.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -548,12 +549,13 @@ class DatabaseWindow(QDialog):
     def _start_streaming_export(self, batch: Dict[str, Any], fmt: str):
         total = int(batch.get("requested_entries", 0))
         if total > 500_000:
-            est_gb = max(0.05, (total * 80) / (1024 ** 3))
+            est_gb_int = max(0, (total * 80) // (1024 ** 3))
+            est_str = f"~{format_scale_label(est_gb_int)} GB" if est_gb_int >= 1 else "~0.05 GB"
             confirm = QMessageBox.warning(
                 self,
                 "Large Batch Export Warning",
-                f"Batch #{batch['id']} contains {total:,} entries.\n"
-                f"Exporting the entire batch will generate ~{est_gb:.1f} GB on disk and may take considerable time.\n\n"
+                f"Batch #{batch['id']} contains {format_scale_label(total)} entries.\n"
+                f"Exporting the entire batch will generate {est_str} on disk and may take considerable time.\n\n"
                 "Do you want to proceed with exporting?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,

@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from core.sequence_generator import format_scale_label
 from database.database_manager import DatabaseManager
 from ui.fluent_widgets import BigIntSpinBox
 from ui.styles import apply_windows_titlebar_theme, detect_active_theme_mode
@@ -107,7 +108,8 @@ class BatchDetailWindow(QDialog):
         start_lbl = QLabel(f"<b>Starting Value:</b> {self.batch.get('starting_code', '')}")
         mantra_val = self.batch.get("mantra_text", "") or "(None)"
         mantra_lbl = QLabel(f"<b>Mantra / Doc Text:</b> {mantra_val}")
-        entries_lbl = QLabel(f"<b>Total Entries:</b> {self.total_entries:,}")
+        entries_lbl = QLabel(f"<b>Total Entries:</b> {format_scale_label(self.total_entries)}")
+        entries_lbl.setToolTip(f"{self.total_entries:,}")
         range_lbl = QLabel(
             f"<b>Sequence Range:</b> {self.batch.get('first_sequence', '')} ➔ {self.batch.get('last_sequence', '')}"
         )
@@ -246,7 +248,9 @@ class BatchDetailWindow(QDialog):
         )
         start_num = offset + 1 if self.total_entries > 0 else 0
         end_num = min(self.total_entries, offset + self.PAGE_SIZE)
-        self.count_badge.setText(f"Entries {start_num:,}–{end_num:,} of {self.total_entries:,}")
+        self.count_badge.setText(
+            f"Entries {format_scale_label(start_num)}–{format_scale_label(end_num)} of {format_scale_label(self.total_entries)}"
+        )
         self._update_pagination_controls(is_search=False)
 
     def _update_pagination_controls(self, is_search: bool):
@@ -358,12 +362,13 @@ class BatchDetailWindow(QDialog):
             return
 
         if self.total_entries > 500_000:
-            est_gb = max(0.05, (self.total_entries * 80) / (1024 ** 3))
+            est_gb_int = max(0, (self.total_entries * 80) // (1024 ** 3))
+            est_str = f"~{format_scale_label(est_gb_int)} GB" if est_gb_int >= 1 else "~0.05 GB"
             confirm = QMessageBox.warning(
                 self,
                 "Large Batch Export Warning",
-                f"Batch #{self.batch['id']} contains {self.total_entries:,} entries.\n"
-                f"Exporting the entire batch will generate ~{est_gb:.1f} GB on disk and may take considerable time.\n\n"
+                f"Batch #{self.batch['id']} contains {format_scale_label(self.total_entries)} entries.\n"
+                f"Exporting the entire batch will generate {est_str} on disk and may take considerable time.\n\n"
                 "Do you want to proceed with exporting?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
@@ -381,7 +386,7 @@ class BatchDetailWindow(QDialog):
             return
 
         self.export_progress = QProgressDialog(
-            f"Exporting {self.total_entries:,} entries...", "Cancel", 0, 1000, self
+            f"Exporting {format_scale_label(self.total_entries)} entries...", "Cancel", 0, 1000, self
         )
         self.export_progress.setWindowModality(Qt.WindowModality.WindowModal)
         self.export_progress.setMinimumDuration(0)

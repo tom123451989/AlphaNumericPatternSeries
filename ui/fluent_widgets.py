@@ -804,8 +804,9 @@ class BigIntSpinBox(QWidget):
         self.line_edit = QLineEdit("1")
         self.line_edit.setObjectName("CodeInput")
         self.line_edit.setMinimumHeight(36)
+        self.line_edit.setPlaceholderText("Count, e.g. 1000, 1T, 1.0e+121")
         self.line_edit.setToolTip(
-            "Enter any positive integer or shorthand (e.g. 1000, 1,000,000,000,000, 1T, 10Q, 1e18)"
+            "Enter any positive integer, shorthand (1T, 100T, 1Q), or scientific notation (e.g. 1.0e+121)"
         )
         self.line_edit.textChanged.connect(self._on_raw_text_changed)
         self.line_edit.editingFinished.connect(self._commit_from_text)
@@ -858,14 +859,29 @@ class BigIntSpinBox(QWidget):
             self.valueChanged.emit(parsed)
 
     def _commit_from_text(self) -> int:
-        from core.sequence_generator import parse_large_count
+        from core.sequence_generator import format_exact_scientific, parse_large_count
 
         raw = self.line_edit.text().strip()
         try:
             parsed = self._clamp(parse_large_count(raw))
         except Exception:
             parsed = self._value
-        self.setValue(parsed)
+            self.setValue(parsed)
+            return parsed
+
+        changed = parsed != self._value
+        self._value = parsed
+        # Preserve clean user notation (e.g. "1.0e+121", "1T") for large counts
+        if parsed >= 10**15 and raw:
+            pass
+        else:
+            formatted = format_exact_scientific(parsed) if parsed >= 10**18 else str(parsed)
+            if self.line_edit.text() != formatted:
+                self.line_edit.blockSignals(True)
+                self.line_edit.setText(formatted)
+                self.line_edit.blockSignals(False)
+        if changed:
+            self.valueChanged.emit(parsed)
         return parsed
 
     def value(self) -> int:
@@ -883,10 +899,12 @@ class BigIntSpinBox(QWidget):
         return self._value
 
     def setValue(self, val: int) -> None:
+        from core.sequence_generator import format_exact_scientific
+
         new_val = self._clamp(int(val))
         changed = new_val != self._value
         self._value = new_val
-        formatted = str(new_val)
+        formatted = format_exact_scientific(new_val) if new_val >= 10**18 else str(new_val)
         if self.line_edit.text() != formatted:
             self.line_edit.blockSignals(True)
             self.line_edit.setText(formatted)

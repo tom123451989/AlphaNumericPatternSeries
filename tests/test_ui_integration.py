@@ -832,7 +832,7 @@ def test_v2_version_dark_docs_templates_jsonl_and_bounded_auto(qapp, tmp_path, m
     from core.version import APP_VERSION
     from ui.about_dialog import AboutDialog, DocumentationDialog
 
-    assert APP_VERSION == "3.0.1"
+    assert APP_VERSION == "3.0.2"
 
     db_path = str(tmp_path / "v2_features_test.sqlite3")
     db_mgr = DatabaseManager(db_path=db_path)
@@ -841,7 +841,7 @@ def test_v2_version_dark_docs_templates_jsonl_and_bounded_auto(qapp, tmp_path, m
     # Dark documentation dialog styling
     about = AboutDialog(parent=window)
     doc = DocumentationDialog(parent=about)
-    assert "v3.0.1" in doc.browser.toPlainText()
+    assert "v3.0.2" in doc.browser.toPlainText()
     assert "#1E222B" in doc.browser.styleSheet() or "#1e222b" in doc.browser.styleSheet().lower()
     doc.close()
     about.close()
@@ -1097,4 +1097,54 @@ def test_trillion_and_quintillion_ui_and_database_pipeline(qapp, tmp_path):
     assert loaded_huge["requested_entries"] == huge_count
     assert db_mgr.get_total_entries_count() == 5_000_000_000_000 + huge_count
 
+    window.close()
+
+
+def test_scientific_notation_e121_end_to_end(qapp, tmp_path):
+    """
+    Verify arbitrary scientific notation input (e.g. '1.0e+121', '1.25E+121', '1.0e+500')
+    works cleanly in BigIntSpinBox, MainWindow generation, SQLite save/reload, and BatchDetailWindow.
+    """
+    from core.sequence_generator import format_exact_scientific, format_scale_label, parse_large_count
+    from ui.batch_detail_window import BatchDetailWindow
+
+    assert parse_large_count("1.0e+121") == 10**121
+    assert parse_large_count("+1.25E+121") == 125 * (10**119)
+    assert parse_large_count("1.0e+500") == 10**500
+    assert format_scale_label(10**121) == "1.00e+121"
+    assert format_exact_scientific(10**121) == "1.0e+121"
+
+    db_path = str(tmp_path / "sci_e121.sqlite3")
+    db_mgr = DatabaseManager(db_path=db_path)
+    window = MainWindow(db_manager=db_mgr)
+
+    window.start_input.setText("SCI1A")
+    window.count_input.line_edit.setText("1.0e+121")
+    assert window.count_input.value() == 10**121
+    window.count_input._commit_from_text()
+    assert window.count_input.text() == "1.0e+121"
+
+    window.generate_series()
+    if window.generation_worker:
+        wait_for_worker(window.generation_worker)
+
+    assert window.table_model.totalRowCount() == 10**121
+    assert "1.00e+121" in window.header_bar.header_state_badge.text()
+
+    window.save_to_database()
+    if window.save_worker:
+        wait_for_worker(window.save_worker)
+
+    latest = db_mgr.get_latest_batch()
+    assert latest is not None
+    assert latest["requested_entries"] == 10**121
+
+    # Re-loading formats cleanly as exact compact scientific notation instead of 122 zeros
+    assert window.load_batch_by_id(latest["id"]) is True
+    assert window.count_input.value() == 10**121
+    assert window.count_input.text() == "1.0e+121"
+
+    detail = BatchDetailWindow(latest, db_mgr, parent=window)
+    assert "1.00e+121" in detail.count_badge.text()
+    detail.close()
     window.close()
