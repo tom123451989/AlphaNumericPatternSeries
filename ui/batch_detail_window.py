@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
 )
 
 from database.database_manager import DatabaseManager
+from ui.fluent_widgets import BigIntSpinBox
 from ui.styles import apply_windows_titlebar_theme, detect_active_theme_mode
 from ui.table_models import DatabaseEntriesTableModel
 from ui.workers import BatchExportWorker, DatabaseLoadWorker
@@ -141,10 +142,10 @@ class BatchDetailWindow(QDialog):
         jump_lbl.setObjectName("SectionHeader")
         search_layout.addWidget(jump_lbl)
 
-        self.jump_spin = QSpinBox()
+        self.jump_spin = BigIntSpinBox()
         self.jump_spin.setRange(1, max(1, self.total_entries))
         self.jump_spin.setValue(1)
-        self.jump_spin.setFixedWidth(130)
+        self.jump_spin.setMinimumWidth(190)
         search_layout.addWidget(self.jump_spin)
 
         jump_btn = QPushButton("Go")
@@ -380,7 +381,7 @@ class BatchDetailWindow(QDialog):
             return
 
         self.export_progress = QProgressDialog(
-            f"Exporting {self.total_entries:,} entries...", "Cancel", 0, self.total_entries, self
+            f"Exporting {self.total_entries:,} entries...", "Cancel", 0, 1000, self
         )
         self.export_progress.setWindowModality(Qt.WindowModality.WindowModal)
         self.export_progress.setMinimumDuration(0)
@@ -397,8 +398,8 @@ class BatchDetailWindow(QDialog):
 
     def _on_export_progress(self, written: int, total: int):
         if self.export_progress:
-            # Guard QProgressDialog 32-bit int ceiling (max 2.14B; 1B fits, scale safely just in case)
-            self.export_progress.setValue(min(written, total))
+            permille = min(1000, max(0, (int(written) * 1000) // int(total))) if total > 0 else 0
+            self.export_progress.setValue(permille)
             self.export_progress.setLabelText(f"Exported {written:,} of {total:,} entries...")
 
     def _on_export_finished(self, written: int, file_path: str):

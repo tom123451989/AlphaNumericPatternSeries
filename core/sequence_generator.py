@@ -8,33 +8,150 @@ Preserves the entire prefix exactly. Numeric characters in the prefix are not in
 Supports rollover across multiple alphabetic positions.
 """
 
-from typing import Generator, List, Tuple
+from typing import Generator, List, Optional, Tuple
 import re
+import sys
 
-MAX_ENTRIES_LIMIT = 1_000_000_000
+# Unlimited capacity (arbitrary-precision Python integers; None denotes no upper cap).
+MAX_ENTRIES_LIMIT: Optional[int] = None
+
+# Precomputed 2-letter bijective base-26 table ('AA'..'ZZ') to halve BigInt divmod loops.
+_PAIR_TABLE: Tuple[str, ...] = tuple(
+    chr(65 + a) + chr(65 + b) for a in range(26) for b in range(26)
+)
+
+_SCALE_NAMES: Tuple[Tuple[int, str], ...] = (
+    (10**33, "Decillion"),
+    (10**30, "Nonillion"),
+    (10**27, "Octillion"),
+    (10**24, "Septillion"),
+    (10**21, "Sextillion"),
+    (10**18, "Quintillion"),
+    (10**15, "Quadrillion"),
+    (10**12, "Trillion"),
+    (10**9, "Billion"),
+    (10**6, "Million"),
+)
+
+
+def format_scale_label(count: int) -> str:
+    """Return a concise human-readable scale badge for large counts (e.g. '1 Trillion')."""
+    if count < 1_000_000:
+        return f"{count:,}"
+    for threshold, name in _SCALE_NAMES:
+        if count >= threshold:
+            whole, rem = divmod(count, threshold)
+            if rem == 0:
+                return f"{whole:,} {name}"
+            tenths = (rem * 100) // threshold
+            return f"{whole:,}.{tenths:02d} {name}"
+    return f"{count:,}"
+
+
+def parse_large_count(raw: str) -> int:
+    """
+    Parse an arbitrary-precision positive integer count from digits, commas,
+    scientific notation (e.g. '1e12'), or scale shorthands ('1K', '10M', '1B',
+    '1T', '100T', '1Q', '1Qi', '1Sx').
+    """
+    txt = (raw or "").strip().replace(",", "").replace("_", "").replace(" ", "")
+    if not txt:
+        raise ValueError("Entry count cannot be empty.")
+
+    lower = txt.lower()
+    suffix_map = (
+        ("qi", 10**18),
+        ("sx", 10**21),
+        ("sp", 10**24),
+        ("oc", 10**27),
+        ("no", 10**30),
+        ("dc", 10**33),
+        ("k", 10**3),
+        ("m", 10**6),
+        ("b", 10**9),
+        ("t", 10**12),
+        ("q", 10**15),
+    )
+    for sfx, mult in suffix_map:
+        if lower.endswith(sfx):
+            num_part = lower[: -len(sfx)]
+            if not num_part:
+                raise ValueError(f"Invalid shorthand count: '{raw}'")
+            if "." in num_part:
+                left, right = num_part.split(".", 1)
+                if not (left.isdigit() or left == "") or not right.isdigit():
+                    raise ValueError(f"Invalid shorthand number: '{raw}'")
+                whole = int(left) if left else 0
+                scale = 10 ** len(right)
+                val = whole * mult + (int(right) * mult) // scale
+            else:
+                val = int(num_part) * mult
+            if val < 1:
+                raise ValueError("Number of entries must be at least 1.")
+            return val
+
+    # Handle exact scientific integer notation like 1e12, 2.5e15, 1e30 without float precision loss
+    if "e" in lower:
+        parts = lower.split("e")
+        if len(parts) != 2:
+            raise ValueError(f"Invalid scientific notation: '{raw}'")
+        mantissa_str, exp_str = parts
+        exp = int(exp_str)
+        if exp < 0 or exp > 10000:
+            raise ValueError("Exponent must be between 0 and 10000.")
+        if "." in mantissa_str:
+            left, right = mantissa_str.split(".", 1)
+            if not (left.isdigit() or left == "") or not right.isdigit():
+                raise ValueError(f"Invalid scientific number: '{raw}'")
+            digits = (left or "0") + right
+            shift = exp - len(right)
+            if shift >= 0:
+                val = int(digits) * (10 ** shift)
+            else:
+                val = int(digits) // (10 ** (-shift))
+        else:
+            val = int(mantissa_str) * (10 ** exp)
+        if val < 1:
+            raise ValueError("Number of entries must be at least 1.")
+        return val
+
+    val = int(txt)
+    if val < 1:
+        raise ValueError("Number of entries must be at least 1.")
+    return val
 
 
 class VirtualCodesSequence:
     """
-    High-performance virtual sequence for massive datasets up to 1,000,000,000 entries.
-    Provides O(1) random access, len(), negative indexing, slices, and iteration
-    without allocating gigabytes of string objects in RAM.
+    Unlimited-scale virtual sequence supporting Billions, Trillions, Quadrillions,
+    and arbitrary-precision integers. Provides O(1) random access, negative indexing,
+    slices, and fast in-place odometer iteration with ~1 KB RAM overhead.
     """
 
     def __init__(self, start_value: str, count: int):
         self.start_value = start_value
-        self.count = count
+        self.count = int(count)
         self.prefix, suffix = split_start_code(start_value)
+        self.suffix = suffix
         self.start_num = letters_to_number(suffix)
-        self._len = count + 1
+        self._len = self.count + 1
 
-    def __len__(self) -> int:
+    def total_entries(self) -> int:
+        """Return exact requested entry count without C Py_ssize_t size cap."""
+        return self.count
+
+    def exact_length(self) -> int:
+        """Return exact element count (count + 1) without C Py_ssize_t size cap."""
         return self._len
 
-    def __getitem__(self, idx):
-        if isinstance(idx, slice):
-            start, stop, step = idx.indices(self._len)
-            return [self[i] for i in range(start, stop, step)]
+    def __len__(self) -> int:
+        return min(self._len, sys.maxsize)
+
+    def __bool__(self) -> bool:
+        return self._len > 0
+
+    def get_entry(self, idx: int) -> str:
+        """Retrieve entry at arbitrary-precision positive or negative index idx."""
         if idx < 0:
             idx += self._len
         if idx < 0 or idx >= self._len:
@@ -43,22 +160,41 @@ class VirtualCodesSequence:
             return self.start_value
         return f"{self.prefix}{number_to_letters(self.start_num + idx)}"
 
+    def __getitem__(self, idx):
+        if isinstance(idx, slice):
+            start, stop, step = idx.indices(self._len)
+            return [self.get_entry(i) for i in range(start, stop, step)]
+        return self.get_entry(idx)
+
     def __iter__(self):
         yield self.start_value
-        for i in range(1, self.count + 1):
-            yield f"{self.prefix}{number_to_letters(self.start_num + i)}"
+        buf = bytearray(self.suffix, "ascii")
+        prefix = self.prefix
+        for _ in range(self.count):
+            _odometer_next(buf)
+            yield f"{prefix}{buf.decode('ascii')}"
 
     def __eq__(self, other):
-        if isinstance(other, (list, tuple, VirtualCodesSequence)):
-            if len(self) != len(other):
+        if isinstance(other, VirtualCodesSequence):
+            if self._len != other._len:
                 return False
-            if len(self) > 100_000:
-                mid = len(self) // 2
+            mid = self._len // 2
+            return (
+                self.get_entry(0) == other.get_entry(0)
+                and self.get_entry(1) == other.get_entry(1)
+                and self.get_entry(mid) == other.get_entry(mid)
+                and self.get_entry(-1) == other.get_entry(-1)
+            )
+        if isinstance(other, (list, tuple)):
+            if self._len != len(other):
+                return False
+            if self._len > 100_000:
+                mid = self._len // 2
                 return (
-                    self[0] == other[0]
-                    and self[1] == other[1]
-                    and self[mid] == other[mid]
-                    and self[-1] == other[-1]
+                    self.get_entry(0) == other[0]
+                    and self.get_entry(1) == other[1]
+                    and self.get_entry(mid) == other[mid]
+                    and self.get_entry(-1) == other[-1]
                 )
             return list(self) == list(other)
         return False
@@ -113,17 +249,22 @@ def letters_to_number(letters: str) -> int:
 
 def number_to_letters(number: int) -> str:
     """
-    Convert a 1-based integer to an Excel-style alphabetical sequence.
+    Convert a 1-based arbitrary-precision integer to an Excel-style alphabetical sequence.
     1 -> 'A', 26 -> 'Z', 27 -> 'AA', 28 -> 'AB', etc.
+    Uses 2-letter bijective base-26 lookup blocks to cut BigInt divmod iterations in half.
     """
     if number < 1:
         raise ValueError(f"Sequence number must be positive (got {number}).")
 
     result = []
+    append = result.append
+    pairs = _PAIR_TABLE
     current = number
-    while current > 0:
-        current, remainder = divmod(current - 1, 26)
-        result.append(chr(ord("A") + remainder))
+    while current > 26:
+        current, idx2 = divmod(current - 27, 676)
+        append(pairs[idx2])
+    if current > 0:
+        append(chr(64 + current))
     return "".join(reversed(result))
 
 
@@ -143,14 +284,12 @@ def generate_sequence_codes(start_value: str, count: int):
     """
     Generate the starting code and the next `count` sequence codes.
     Total elements returned: count + 1.
-    For count > 250,000, returns a VirtualCodesSequence with O(1) memory footprint.
+    For count > 250,000 (Billions, Trillions, Quadrillions, and beyond), returns
+    a VirtualCodesSequence with O(1) memory footprint and microsecond lookups.
     """
+    count = int(count)
     if count < 1:
         raise ValueError("Number of entries must be at least 1.")
-    if count > MAX_ENTRIES_LIMIT:
-        raise ValueError(
-            f"Number of entries cannot exceed {MAX_ENTRIES_LIMIT:,} (requested {count:,})."
-        )
 
     if count > 250_000:
         return VirtualCodesSequence(start_value, count)
@@ -179,12 +318,9 @@ def iter_table_entries(start_value: str, count: int) -> Generator[Tuple[int, str
     """
     from core.expression_formatter import format_expression
 
+    count = int(count)
     if count < 1:
         raise ValueError("Number of entries must be at least 1.")
-    if count > MAX_ENTRIES_LIMIT:
-        raise ValueError(
-            f"Number of entries cannot exceed {MAX_ENTRIES_LIMIT:,} (requested {count:,})."
-        )
 
     prefix, suffix = split_start_code(start_value)
     buf = bytearray(suffix, "ascii")

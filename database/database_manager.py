@@ -13,6 +13,22 @@ from datetime import datetime
 from typing import Any, Callable, Dict, Generator, Iterable, List, Optional, Tuple
 
 
+_SQLITE_INT64_MAX = 9_223_372_036_854_775_807
+
+
+def _encode_db_count(value: int):
+    """Store arbitrary Python int natively if 64-bit signed, else lossless decimal text."""
+    iv = int(value)
+    return iv if -_SQLITE_INT64_MAX - 1 <= iv <= _SQLITE_INT64_MAX else str(iv)
+
+
+def _decode_db_count(value: Any) -> int:
+    """Decode SQLite INTEGER or decimal text count back into arbitrary-precision Python int."""
+    if value is None or value == "":
+        return 0
+    return int(value)
+
+
 def get_default_db_path() -> str:
     """
     Returns default platform-appropriate SQLite database path:
@@ -345,7 +361,7 @@ class DatabaseManager:
                     (
                         created_at,
                         starting_code,
-                        requested_entries,
+                        _encode_db_count(requested_entries),
                         first_sequence,
                         last_sequence,
                         mantra_id,
@@ -443,7 +459,12 @@ class DatabaseManager:
         with self.connection_scope() as conn:
             cursor = conn.cursor()
             cursor.execute(query, params)
-            return [dict(row) for row in cursor.fetchall()]
+            rows = []
+            for row in cursor.fetchall():
+                d = dict(row)
+                d["requested_entries"] = _decode_db_count(d.get("requested_entries", 0))
+                rows.append(d)
+            return rows
 
     def get_batches_count(
         self,
@@ -473,13 +494,23 @@ class DatabaseManager:
 
     def get_total_entries_count(self) -> int:
         """
-        Return sum of requested_entries across all saved batches in this database.
+        Return exact arbitrary-precision sum of requested_entries across all saved batches.
+        Handles values larger than SQLite 64-bit signed INTEGER seamlessly.
         """
         with self.connection_scope() as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT COALESCE(SUM(requested_entries), 0) FROM generation_batches;")
-            row = cursor.fetchone()
-            return int(row[0]) if row else 0
+            cursor.execute("SELECT 1 FROM generation_batches WHERE typeof(requested_entries) = 'text' LIMIT 1;")
+            has_text_bigint = cursor.fetchone() is not None
+            if not has_text_bigint:
+                try:
+                    cursor.execute("SELECT COALESCE(SUM(requested_entries), 0) FROM generation_batches;")
+                    row = cursor.fetchone()
+                    if row and row[0] is not None and not isinstance(row[0], float):
+                        return int(row[0])
+                except Exception:
+                    pass
+            cursor.execute("SELECT requested_entries FROM generation_batches;")
+            return sum(_decode_db_count(r[0]) for r in cursor.fetchall())
 
     def get_batch_by_id(self, batch_id: int) -> Optional[Dict[str, Any]]:
         """
@@ -500,7 +531,11 @@ class DatabaseManager:
                 (batch_id,),
             )
             row = cursor.fetchone()
-            return dict(row) if row else None
+            if not row:
+                return None
+            d = dict(row)
+            d["requested_entries"] = _decode_db_count(d.get("requested_entries", 0))
+            return d
 
     def get_latest_batch(self) -> Optional[Dict[str, Any]]:
         """
@@ -540,7 +575,12 @@ class DatabaseManager:
         start_code = batch["starting_code"]
         total_entries = batch["requested_entries"]
 
-        from core.sequence_generator import split_start_code, number_to_letters, letters_to_number
+        from core.sequence_generator import (
+            _odometer_next,
+            letters_to_number,
+            number_to_letters,
+            split_start_code,
+        )
         from core.expression_formatter import format_expression
 
         prefix, suffix = split_start_code(start_code)
@@ -555,9 +595,11 @@ class DatabaseManager:
             match_count = 0
             # Scan for matches up to requested limit (max 5,000 matches for responsiveness)
             scan_max = min(total_entries, 100_000)
+            buf = bytearray(suffix, "ascii")
+            prev_code = f"{prefix}{suffix}"
             for k in range(1, scan_max + 1):
-                curr_code = f"{prefix}{number_to_letters(start_num + k)}"
-                prev_code = f"{prefix}{number_to_letters(start_num + k - 1)}"
+                _odometer_next(buf)
+                curr_code = f"{prefix}{buf.decode('ascii')}"
                 expr = format_expression(prev_code)
                 if st_clean in curr_code.upper() or st_clean in expr.upper() or st_clean in str(k):
                     if match_count >= off:
@@ -569,20 +611,27 @@ class DatabaseManager:
                         if len(results) >= lim:
                             break
                     match_count += 1
+                prev_code = curr_code
             return results
         else:
-            # Direct slice in O(1) time
+            # Direct slice in O(1) seek + linear odometer step
             start_k = off + 1
             end_k = min(total_entries, off + lim)
+            if start_k > end_k:
+                return results
+            prev_letters = number_to_letters(start_num + start_k - 1) if start_k > 1 else suffix
+            buf = bytearray(prev_letters, "ascii")
+            prev_code = f"{prefix}{prev_letters}"
             for k in range(start_k, end_k + 1):
-                curr_code = f"{prefix}{number_to_letters(start_num + k)}"
-                prev_code = f"{prefix}{number_to_letters(start_num + k - 1)}"
+                _odometer_next(buf)
+                curr_code = f"{prefix}{buf.decode('ascii')}"
                 expr = format_expression(prev_code)
                 results.append({
                     "entry_number": k,
                     "sequence_code": curr_code,
                     "formatted_expression": expr,
                 })
+                prev_code = curr_code
             return results
 
     def iter_batch_entries(
@@ -593,7 +642,8 @@ class DatabaseManager:
     ) -> Generator[Tuple[int, str, str], None, None]:
         """
         Stream (entry_number, sequence_code, formatted_expression) lazily for a batch
-        using O(1) memory overhead. Safe for batches up to 1,000,000,000 entries.
+        using O(1) memory overhead and fast in-place odometer iteration. Safe for
+        unlimited batch sizes (Billions, Trillions, Quadrillions, and beyond).
         """
         batch = self.get_batch_by_id(batch_id)
         if not batch:
@@ -605,15 +655,23 @@ class DatabaseManager:
         if k_start > k_end:
             return
 
-        from core.sequence_generator import split_start_code, number_to_letters, letters_to_number
+        from core.sequence_generator import (
+            _odometer_next,
+            letters_to_number,
+            number_to_letters,
+            split_start_code,
+        )
         from core.expression_formatter import format_expression
 
         prefix, suffix = split_start_code(batch["starting_code"])
         start_num = letters_to_number(suffix)
 
-        prev_code = f"{prefix}{number_to_letters(start_num + k_start - 1)}" if k_start > 1 else f"{prefix}{suffix}"
+        prev_letters = number_to_letters(start_num + k_start - 1) if k_start > 1 else suffix
+        buf = bytearray(prev_letters, "ascii")
+        prev_code = f"{prefix}{prev_letters}"
         for k in range(k_start, k_end + 1):
-            curr_code = f"{prefix}{number_to_letters(start_num + k)}"
+            _odometer_next(buf)
+            curr_code = f"{prefix}{buf.decode('ascii')}"
             expr = format_expression(prev_code)
             yield k, curr_code, expr
             prev_code = curr_code
@@ -654,6 +712,7 @@ class DatabaseManager:
         Check if an identical batch has already been saved to prevent accidental duplicate saves.
         Returns the batch ID if found, otherwise None.
         """
+        encoded_count = _encode_db_count(requested_entries)
         with self.connection_scope() as conn:
             cursor = conn.cursor()
             if mantra_text:
@@ -667,7 +726,7 @@ class DatabaseManager:
                       AND (b.mantra_text = ? OR m.text = ?)
                     ORDER BY b.id DESC LIMIT 1
                     """,
-                    (starting_code, requested_entries, first_sequence, last_sequence, mantra_text, mantra_text),
+                    (starting_code, encoded_count, first_sequence, last_sequence, mantra_text, mantra_text),
                 )
             else:
                 cursor.execute(
@@ -679,7 +738,7 @@ class DatabaseManager:
                       AND COALESCE(b.mantra_text, '') = '' AND b.mantra_id IS NULL
                     ORDER BY b.id DESC LIMIT 1
                     """,
-                    (starting_code, requested_entries, first_sequence, last_sequence),
+                    (starting_code, encoded_count, first_sequence, last_sequence),
                 )
             row = cursor.fetchone()
             return row["id"] if row else None
@@ -799,6 +858,7 @@ class DatabaseManager:
 
         for s in shards:
             p = self.get_shard_path(s)
+            s["total_entries"] = _decode_db_count(s.get("total_entries", 0))
             s["resolved_path"] = p
             s["exists"] = os.path.isfile(p)
             if s["exists"]:
@@ -826,8 +886,10 @@ class DatabaseManager:
         sc = sqlite3.connect(p, timeout=30.0)
         try:
             sc_cur = sc.cursor()
-            sc_cur.execute("SELECT COUNT(*), COALESCE(SUM(requested_entries), 0), MIN(id), MAX(id) FROM generation_batches;")
-            cnt, tot_e, min_id, max_id = sc_cur.fetchone()
+            sc_cur.execute("SELECT COUNT(*), MIN(id), MAX(id) FROM generation_batches;")
+            cnt, min_id, max_id = sc_cur.fetchone()
+            sc_cur.execute("SELECT requested_entries FROM generation_batches;")
+            tot_e = sum(_decode_db_count(r[0]) for r in sc_cur.fetchall())
         finally:
             sc.close()
 
@@ -843,7 +905,7 @@ class DatabaseManager:
                     SET batch_count = ?, total_entries = ?, min_batch_id = ?, max_batch_id = ?, file_size_bytes = ?
                     WHERE id = ?
                     """,
-                    (cnt, tot_e, min_id or 0, max_id or 0, fsize, shard_id),
+                    (cnt, _encode_db_count(tot_e), min_id or 0, max_id or 0, fsize, shard_id),
                 )
             conn.commit()
 
@@ -908,7 +970,7 @@ class DatabaseManager:
 
             cur.execute(
                 """
-                SELECT COUNT(*), MIN(id), MAX(id), COALESCE(SUM(requested_entries), 0),
+                SELECT COUNT(*), MIN(id), MAX(id),
                        MIN(created_at), MAX(created_at)
                 FROM generation_batches
                 WHERE id <= ?
@@ -919,8 +981,10 @@ class DatabaseManager:
             batch_count = int(agg[0] or 0)
             if batch_count == 0:
                 return None
-            min_id, max_id, total_entries, min_dt, max_dt = (
-                int(agg[1]), int(agg[2]), int(agg[3]), agg[4] or "", agg[5] or ""
+            cur.execute("SELECT requested_entries FROM generation_batches WHERE id <= ?;", (cutoff_id,))
+            total_entries = sum(_decode_db_count(r[0]) for r in cur.fetchall())
+            min_id, max_id, min_dt, max_dt = (
+                int(agg[1]), int(agg[2]), agg[3] or "", agg[4] or ""
             )
 
             cur.execute("SELECT starting_code FROM generation_batches WHERE id = ?", (min_id,))
@@ -1012,7 +1076,7 @@ class DatabaseManager:
                 """,
                 (
                     chunk_filename, chunk_path, min_id, max_id,
-                    batch_count, total_entries, min_dt, max_dt,
+                    batch_count, _encode_db_count(total_entries), min_dt, max_dt,
                     first_code, last_code, file_size, now_str,
                 ),
             )

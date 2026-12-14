@@ -109,12 +109,15 @@ class SpreadsheetTableModel(QAbstractTableModel):
     def set_codes(self, codes: List[str]) -> None:
         """
         Set the generated sequence codes.
-        Length of codes is total_count + 1 (starting code + next codes).
+        Total elements is total_count + 1 (starting code + next codes).
         The view displays up to the latest 50 entries in descending order.
         """
         self.beginResetModel()
         self.codes = codes
-        self._total_entries = max(0, len(codes) - 1)
+        if hasattr(codes, "total_entries"):
+            self._total_entries = codes.total_entries()
+        else:
+            self._total_entries = max(0, len(codes) - 1)
 
         if self._total_entries > self.MAX_DISPLAY_ROWS:
             self._display_count = self.MAX_DISPLAY_ROWS
@@ -230,8 +233,23 @@ class SpreadsheetTableModel(QAbstractTableModel):
     def iter_entries(self) -> Generator[Tuple[int, str, str], None, None]:
         """
         Yields ALL (entry_number, sequence_code, formatted_expression) in the full series in ascending order (1..N).
-        Used for saving to database and full file exports.
+        Uses in-place bytearray odometer iteration when streaming VirtualCodesSequence for maximum throughput.
         """
+        from core.sequence_generator import VirtualCodesSequence, _odometer_next
+
+        if isinstance(self.codes, VirtualCodesSequence):
+            prefix = self.codes.prefix
+            buf = bytearray(self.codes.suffix, "ascii")
+            prev_code = self.codes.start_value
+            tmpl = self._template
+            for idx in range(1, self._total_entries + 1):
+                _odometer_next(buf)
+                curr_code = f"{prefix}{buf.decode('ascii')}"
+                expr = format_expression(prev_code, template=tmpl)
+                yield (idx, curr_code, expr)
+                prev_code = curr_code
+            return
+
         for i in range(self._total_entries):
             seq = self.codes[i + 1]
             expr = format_expression(self.codes[i], template=self._template)

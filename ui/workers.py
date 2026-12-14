@@ -22,14 +22,14 @@ class GenerationWorker(QThread):
     Worker thread for generating sequence codes in the background.
     """
 
-    progress = Signal(int, int)  # (current, total)
-    finished = Signal(object)    # codes sequence (list or VirtualCodesSequence)
+    progress = Signal(object, object)  # (current, total) - arbitrary-precision Python int
+    finished = Signal(object)          # codes sequence (list or VirtualCodesSequence)
     error = Signal(str)
 
     def __init__(self, start_value: str, count: int, num_cores: int = 1, parent=None):
         super().__init__(parent)
         self.start_value = start_value
-        self.count = count
+        self.count = int(count)
         self.num_cores = max(1, num_cores)
         self._is_cancelled = False
 
@@ -42,17 +42,17 @@ class GenerationWorker(QThread):
             start_num = letters_to_number(suffix)
             total = self.count
 
-            # Massive datasets (> 250,000 up to 1,000,000,000):
-            # Instant virtual representation with zero memory overhead
+            # Massive datasets (> 250,000 up to Billions, Trillions, Quadrillions & beyond):
+            # Instant O(1) virtual representation with zero memory overhead
             if total > 250_000:
                 from core.sequence_generator import VirtualCodesSequence
-                steps = 20
+                steps = 5
                 for s in range(1, steps + 1):
                     if self._is_cancelled:
                         return
                     cur = (total * s) // steps
                     self.progress.emit(cur, total)
-                    self.msleep(8)
+                    self.msleep(2)
 
                 if not self._is_cancelled:
                     self.finished.emit(VirtualCodesSequence(self.start_value, total))
@@ -127,8 +127,8 @@ class DatabaseSaveWorker(QThread):
     Worker thread for saving generation batches to SQLite without freezing the GUI.
     """
 
-    progress = Signal(int, int)  # (saved, total)
-    finished = Signal(int)       # batch_id
+    progress = Signal(object, object)  # (saved, total)
+    finished = Signal(int)             # batch_id
     error = Signal(str)
 
     def __init__(
@@ -220,8 +220,8 @@ class BatchExportWorker(QThread):
     Background worker for streaming large batch exports to CSV or TXT without blocking the GUI.
     """
 
-    progress = Signal(int, int)  # (written, total)
-    finished = Signal(int, str)  # (written, file_path)
+    progress = Signal(object, object)  # (written, total)
+    finished = Signal(object, str)     # (written, file_path)
     error = Signal(str)
 
     def __init__(
@@ -341,8 +341,8 @@ class SeriesExportWorker(QThread):
     without blocking the GUI thread on large/virtual sequences.
     """
 
-    progress = Signal(int, int)  # (written, total)
-    finished = Signal(int, str, str)  # (written, file_path, fmt)
+    progress = Signal(object, object)    # (written, total)
+    finished = Signal(object, str, str)  # (written, file_path, fmt)
     error = Signal(str)
 
     def __init__(

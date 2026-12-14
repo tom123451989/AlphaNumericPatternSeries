@@ -779,3 +779,132 @@ class CommandPaletteOverlay(QDialog):
                 self.list_widget.setCurrentRow(cur - 1)
             return
         super().keyPressEvent(event)
+
+
+class BigIntSpinBox(QWidget):
+    """
+    Arbitrary-precision positive integer input widget replacing 32-bit QSpinBox
+    so users can enter Billions, Trillions, Quadrillions, Quintillions, or any integer
+    (plus shorthand like '1T', '500T', '1Q', '1e15') with zero overflow.
+    """
+
+    valueChanged = Signal(object)
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._min_val: int = 1
+        self._max_val: Optional[int] = None
+        self._single_step: int = 100
+        self._value: int = 1
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+
+        self.line_edit = QLineEdit("1")
+        self.line_edit.setObjectName("CodeInput")
+        self.line_edit.setMinimumHeight(36)
+        self.line_edit.setToolTip(
+            "Enter any positive integer or shorthand (e.g. 1000, 1,000,000,000,000, 1T, 10Q, 1e18)"
+        )
+        self.line_edit.textChanged.connect(self._on_raw_text_changed)
+        self.line_edit.editingFinished.connect(self._commit_from_text)
+        layout.addWidget(self.line_edit, stretch=1)
+
+        self.dec_btn = QPushButton("−")
+        self.dec_btn.setObjectName("PresetChipBtn")
+        self.dec_btn.setFixedSize(30, 36)
+        self.dec_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.dec_btn.clicked.connect(lambda: self._step(-1))
+        layout.addWidget(self.dec_btn)
+
+        self.inc_btn = QPushButton("+")
+        self.inc_btn.setObjectName("PresetChipBtn")
+        self.inc_btn.setFixedSize(30, 36)
+        self.inc_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.inc_btn.clicked.connect(lambda: self._step(1))
+        layout.addWidget(self.inc_btn)
+
+    def setRange(self, min_val: int, max_val: Optional[int] = None) -> None:
+        self._min_val = int(min_val)
+        self._max_val = int(max_val) if max_val is not None else None
+        if self._value < self._min_val:
+            self.setValue(self._min_val)
+        elif self._max_val is not None and self._value > self._max_val:
+            self.setValue(self._max_val)
+
+    def setSingleStep(self, step: int) -> None:
+        self._single_step = max(1, int(step))
+
+    def _clamp(self, val: int) -> int:
+        if val < self._min_val:
+            val = self._min_val
+        if self._max_val is not None and val > self._max_val:
+            val = self._max_val
+        return val
+
+    def _on_raw_text_changed(self, raw: str) -> None:
+        from core.sequence_generator import parse_large_count
+
+        txt = (raw or "").strip()
+        if not txt:
+            return
+        try:
+            parsed = self._clamp(parse_large_count(txt))
+        except Exception:
+            return
+        if parsed != self._value:
+            self._value = parsed
+            self.valueChanged.emit(parsed)
+
+    def _commit_from_text(self) -> int:
+        from core.sequence_generator import parse_large_count
+
+        raw = self.line_edit.text().strip()
+        try:
+            parsed = self._clamp(parse_large_count(raw))
+        except Exception:
+            parsed = self._value
+        self.setValue(parsed)
+        return parsed
+
+    def value(self) -> int:
+        from core.sequence_generator import parse_large_count
+
+        raw = self.line_edit.text().strip()
+        if raw:
+            try:
+                parsed = self._clamp(parse_large_count(raw))
+                if parsed != self._value:
+                    self._value = parsed
+                return parsed
+            except Exception:
+                pass
+        return self._value
+
+    def setValue(self, val: int) -> None:
+        new_val = self._clamp(int(val))
+        changed = new_val != self._value
+        self._value = new_val
+        formatted = str(new_val)
+        if self.line_edit.text() != formatted:
+            self.line_edit.blockSignals(True)
+            self.line_edit.setText(formatted)
+            self.line_edit.blockSignals(False)
+        if changed:
+            self.valueChanged.emit(new_val)
+
+    def text(self) -> str:
+        return self.line_edit.text()
+
+    def _step(self, direction: int) -> None:
+        cur = self.value()
+        delta = self._single_step * direction
+        self.setValue(cur + delta)
+
+    def hasFocus(self) -> bool:
+        return super().hasFocus() or self.line_edit.hasFocus()
+
+    def setFocus(self) -> None:
+        self.line_edit.setFocus()
+        self.line_edit.selectAll()

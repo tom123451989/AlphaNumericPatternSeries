@@ -125,7 +125,7 @@ All margins, padding, gaps, control heights, and shell dimensions snap to multip
 
 UI rendering stays strictly isolated from compute and disk I/O via `PySide6.QtCore.QThread` workers (`ui/workers.py`):
 
-- **`GenerationWorker`**: Generates single-core or multi-core (`ProcessPoolExecutor`) sequences and massive virtual ranges (`VirtualCodesSequence`, up to `1,000,000,000` entries) with bounded progress emissions.
+- **`GenerationWorker`**: Generates single-core or multi-core (`ProcessPoolExecutor`) sequences and unlimited virtual ranges (`VirtualCodesSequence`, supporting Billions, Trillions, Quadrillions, and arbitrary-precision integers) with bounded progress emissions.
 - **`DatabaseSaveWorker`**: Streams generated sequences into SQLite batches cleanly off the main thread.
 - **`DatabaseLoadWorker` & `DatabaseStatsWorker`**: Fetches paginated batch slices and database/chunk storage telemetry asynchronously.
 - **`SeriesExportWorker` & `BatchExportWorker`**: Streams full TXT/CSV/JSONL exports with 1 MB buffered I/O off the GUI thread with real-time progress and cancellation support.

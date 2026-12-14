@@ -25,11 +25,11 @@
   <h1>AlphaNumeric Pattern Series Generator — Complete User Documentation</h1>
 
   <div class="meta">
-    <b>Application:</b> AlphaNumeric Pattern Series Generator (v3.0.0)<br>
+    <b>Application:</b> AlphaNumeric Pattern Series Generator (v3.0.1)<br>
     <b>Developer:</b> Chotu TPP<br>
     <b>Platform:</b> Windows 10/11, Ubuntu Linux &amp; macOS (100% Offline Standalone App)<br>
     <b>GitHub:</b> <a href="https://github.com/tom123451989/AlphaNumericPatternSeries">https://github.com/tom123451989/AlphaNumericPatternSeries</a><br>
-    <b>Maximum Capacity:</b> Up to 1,000,000,000 (1 Billion) entries per batch
+    <b>Capacity:</b> Unlimited entries per batch (supports 1,000,000,000+ Billions, Trillions, Quadrillions, and beyond)
   </div>
 
   <h2>1. Overview</h2>
@@ -43,7 +43,7 @@
   <ol>
     <li><b>Mantra or Doc Text (Optional):</b> Enter any reference text, mantra, or document label in the top box. It is saved automatically in the database across restarts and attached to every batch you save.</li>
     <li><b>Starting Value:</b> Enter any alphanumeric code ending with English letters (for example: <code>A1JAVRIP</code>, <code>A1A</code>, <code>A1Z</code>, or <code>ABC123XYZ</code>).</li>
-    <li><b>Number of Entries:</b> Choose how many consecutive entries to generate (from <code>1</code> up to <code>1,000,000,000</code>).</li>
+    <li><b>Number of Entries (Unlimited):</b> Enter any positive integer with no upper cap — type digits, commas, scientific notation, or shorthand presets (<code>1K</code>, <code>1M</code>, <code>1B</code> / <code>1,000,000,000</code>, <code>1T</code> Trillion, <code>100T</code>, <code>1Q</code> Quadrillion).</li>
     <li><b>Preview:</b> Verify the live formula in <b>OUTPUT PATTERN PREVIEW</b> before generating.</li>
     <li><b>Generate Series:</b> Click <b>Generate Series</b> (or press <code>Enter</code>). The spreadsheet shows the latest 50 entries in <i>descending</i> order (newest entry at the top).</li>
     <li><b>Save Generated Entries to Database:</b> Click this green button to save the batch definition into your local SQLite database.</li>
@@ -65,7 +65,7 @@
 
   <h2>4. Toolbar Buttons Explained</h2>
   <ul>
-    <li><b>Generate Series:</b> Runs background generation (single-core or multi-core CPU parallel workers; datasets over 250,000 entries use O(1) virtual storage for instant calculation up to 1 billion entries).</li>
+    <li><b>Generate Series:</b> Runs background generation (single-core or multi-core CPU parallel workers; datasets over 250,000 entries use O(1) virtual storage for instant calculation across Millions, Billions, Trillions, Quadrillions, and beyond).</li>
     <li><b>Save Generated Entries to Database:</b> Saves batch metadata and deduplicated mantra text to SQLite. Detects duplicates to prevent accidental double-saves.</li>
     <li><b>Use Latest Sequence as Start:</b> Automatically copies the last generated (or last saved DB) sequence into <i>Starting Value</i> so your next batch continues seamlessly without gaps.</li>
     <li><b>View Saved Database:</b> Opens the Database Manager to browse, search, sort, split, backup, import, compact, or inspect saved batches.</li>
@@ -98,13 +98,13 @@
 
   <h2>6. Inspecting Batches &amp; Exporting</h2>
   <ul>
-    <li><b>Inspect Selected Batch (or Double-Click):</b> Opens batches of any size (up to 1,000,000,000 entries) instantly using 10,000-row virtual pages and a <b>Go to Entry #</b> jump box.</li>
+    <li><b>Inspect Selected Batch (or Double-Click):</b> Opens batches of any size (Billions, Trillions, Quadrillions+) instantly using 10,000-row virtual pages and an arbitrary-precision <b>Go to Entry #</b> jump box.</li>
     <li><b>Copy Displayed Rows / Ctrl+C:</b> Copies selected rows (or all visible latest 50 rows) in tab-separated format ready for Excel.</li>
     <li><b>Export TXT / CSV:</b> Exports series cleanly using UTF-8 encoding. Exporting huge batches streams row-by-row with a progress bar and Cancel button.</li>
   </ul>
 
   <div class="warn">
-    <b>Disk Space Notice:</b> Exporting a 1,000,000,000-entry batch to a physical TXT/CSV file requires tens of gigabytes of free disk space. The database itself stays tiny because entries are computed mathematically on demand.
+    <b>Disk Space Notice:</b> Exporting a Billion- or Trillion-entry batch to a physical TXT/CSV/JSONL file requires substantial disk space. The database itself stays tiny because entries are computed mathematically on demand in O(1) space.
   </div>
 
   <h2>7. Keyboard Shortcuts &amp; Tips</h2>

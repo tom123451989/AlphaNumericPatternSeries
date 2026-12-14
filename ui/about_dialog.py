@@ -200,7 +200,7 @@ class AboutDialog(QDialog):
         accent = get_palette(detect_active_theme_mode(self))["accent_primary"]
         details_body = QLabel(
             f"• <b>Developer:</b> {APP_DEVELOPER}<br>"
-            "• <b>Capacity:</b> Up to <b>1,000,000,000</b> (1 Billion) entries per batch with O(1) virtual storage<br>"
+            "• <b>Capacity:</b> <b>Unlimited</b> entries per batch (Billions, Trillions, Quadrillions+) with O(1) virtual storage<br>"
             "• <b>Engine:</b> Multi-core parallel processing + PySide6 Fluent UI + SQLite3 WAL<br>"
             "• <b>Database Scaling:</b> Mantra deduplication, paginated viewer, and automatic multi-file DB chunking<br>"
             "• <b>Platforms &amp; Mode:</b> Windows, Ubuntu Linux &amp; macOS — 100% Offline standalone application<br>"
@@ -224,10 +224,10 @@ class AboutDialog(QDialog):
         guide_layout.addWidget(guide_hdr)
 
         guide_body = QLabel(
-            "<b>1. Enter Starting Value &amp; Count:</b> Type a starting code ending in letters (e.g. <code>A1JAVRIP</code>) and pick 1–1,000,000,000 entries.<br>"
+            "<b>1. Enter Starting Value &amp; Count:</b> Type a starting code ending in letters (e.g. <code>A1JAVRIP</code>) and pick any count (e.g. <code>1000</code>, <code>1T</code>, <code>100T</code>, <code>1Q</code>).<br>"
             "<b>2. Generate Series:</b> Click <b>Generate Series</b> (or select cores with <b>CPU Cores</b>) to view the latest 50 rows descending.<br>"
             "<b>3. Save &amp; Chain:</b> Click <b>Save Generated Entries to Database</b>, use <b>Use Latest Sequence as Start</b>, or run <b>▶ Auto</b> to loop.<br>"
-            "<b>4. Manage &amp; Split Database:</b> Use the <b>Database</b> rail page or <b>View Saved Database</b> to inspect billion-entry batches, export TXT/CSV/JSONL, or configure chunks.<br>"
+            "<b>4. Manage &amp; Split Database:</b> Use the <b>Database</b> rail page or <b>View Saved Database</b> to inspect trillion-entry+ batches, export TXT/CSV/JSONL, or configure chunks.<br>"
             "<b>5. Notes &amp; Export:</b> Record project notes anytime in <b>Notes</b> or export full sequences via TXT/CSV/JSONL."
         )
         guide_body.setWordWrap(True)

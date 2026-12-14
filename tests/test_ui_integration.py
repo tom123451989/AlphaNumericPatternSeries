@@ -510,6 +510,7 @@ def test_database_window_pagination_and_billion_batch_detail(qapp, tmp_path):
     Verify DatabaseWindow handles hundreds of batches via server-side pagination
     without hanging, and BatchDetailWindow opens a 1,000,000,000-entry batch instantly.
     """
+    from core.sequence_generator import generate_sequence_codes
     from ui.batch_detail_window import BatchDetailWindow
 
     db_path = str(tmp_path / "paginated_ui_test.sqlite3")
@@ -831,7 +832,7 @@ def test_v2_version_dark_docs_templates_jsonl_and_bounded_auto(qapp, tmp_path, m
     from core.version import APP_VERSION
     from ui.about_dialog import AboutDialog, DocumentationDialog
 
-    assert APP_VERSION == "3.0.0"
+    assert APP_VERSION == "3.0.1"
 
     db_path = str(tmp_path / "v2_features_test.sqlite3")
     db_mgr = DatabaseManager(db_path=db_path)
@@ -840,7 +841,7 @@ def test_v2_version_dark_docs_templates_jsonl_and_bounded_auto(qapp, tmp_path, m
     # Dark documentation dialog styling
     about = AboutDialog(parent=window)
     doc = DocumentationDialog(parent=about)
-    assert "v3.0.0" in doc.browser.toPlainText()
+    assert "v3.0.1" in doc.browser.toPlainText()
     assert "#1E222B" in doc.browser.styleSheet() or "#1e222b" in doc.browser.styleSheet().lower()
     doc.close()
     about.close()
@@ -1041,4 +1042,59 @@ def test_v3_accent_toasts_command_palette_sparkline_tray_and_async_hydration(qap
     # Tray control safety (works cleanly even in offscreen mode without tray daemon)
     window.minimize_to_tray()
     window.restore_from_tray()
+    window.close()
+
+
+def test_trillion_and_quintillion_ui_and_database_pipeline(qapp, tmp_path):
+    """
+    Verify unlimited entry counts in UI, SQLite persistence, and BatchDetailWindow
+    inspection for Trillion (10^12) and 100-Quintillion (10^20, > INT64) scales.
+    """
+    from core.sequence_generator import generate_sequence_codes
+    from ui.batch_detail_window import BatchDetailWindow
+
+    db_path = str(tmp_path / "trillion_scale.sqlite3")
+    db_mgr = DatabaseManager(db_path=db_path)
+    window = MainWindow(db_manager=db_mgr)
+
+    # Shorthand input in BigIntSpinBox -> 5 Trillion
+    window.start_input.setText("TRL1A")
+    window.count_input.line_edit.setText("5T")
+    assert window.count_input.value() == 5_000_000_000_000
+    window.generate_series()
+    if window.generation_worker:
+        wait_for_worker(window.generation_worker)
+
+    assert window.table_model.totalRowCount() == 5_000_000_000_000
+    assert window.table_model.rowCount() == 50
+
+    # Save 5 Trillion batch to SQLite + open BatchDetailWindow + jump to 4,999,999,999,995
+    window.save_to_database()
+    if window.save_worker:
+        wait_for_worker(window.save_worker)
+
+    latest = db_mgr.get_latest_batch()
+    assert latest is not None
+    assert latest["requested_entries"] == 5_000_000_000_000
+
+    detail = BatchDetailWindow(latest, db_mgr, parent=window)
+    detail.jump_spin.setValue(4_999_999_999_995)
+    detail._jump_to_entry()
+    assert detail.table_model.rowCount() > 0
+    detail.close()
+
+    # Verify > INT64 count (10^20 = 100 Quintillion) persists losslessly in SQLite
+    huge_count = 10**20
+    huge_codes = generate_sequence_codes("QNT1A", huge_count)
+    huge_bid = db_mgr.save_batch(
+        starting_code="QNT1A",
+        requested_entries=huge_count,
+        first_sequence=huge_codes[1],
+        last_sequence=huge_codes[-1],
+        mantra_text="QuintillionScale",
+    )
+    loaded_huge = db_mgr.get_batch_by_id(huge_bid)
+    assert loaded_huge["requested_entries"] == huge_count
+    assert db_mgr.get_total_entries_count() == 5_000_000_000_000 + huge_count
+
     window.close()

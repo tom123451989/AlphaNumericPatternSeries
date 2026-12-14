@@ -125,6 +125,7 @@ def test_validation_errors():
     with pytest.raises(ValueError, match="at least 1"):
         generate_sequence_codes("A1A", -5)
 
-    # Count > MAX_ENTRIES_LIMIT
-    with pytest.raises(ValueError, match="cannot exceed"):
-        generate_sequence_codes("A1A", MAX_ENTRIES_LIMIT + 1)
+    # Unlimited upper capacity (Trillion+ accepted cleanly; MAX_ENTRIES_LIMIT is None)
+    assert MAX_ENTRIES_LIMIT is None
+    trillion_seq = generate_sequence_codes("A1A", 1_000_000_000_000)
+    assert trillion_seq.total_entries() == 1_000_000_000_000

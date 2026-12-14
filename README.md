@@ -30,7 +30,7 @@ The application generates alphanumeric sequences using Excel-style column progre
   - Prominent button located immediately to the right of the "Notes" button.
   - Automatically detects system hardware cores and threads (`os.cpu_count()`).
   - Interactive configuration dialog with slider, spinbox, and quick presets (Single Core, Half Cores, Max Cores).
-  - Multi-process parallel generation distributes chunked generation across dedicated CPU processes, bypassing Python's GIL for maximum throughput on up to 1,000,000,000 entries.
+  - Multi-process parallel generation distributes chunked generation across dedicated CPU processes, bypassing Python's GIL, alongside $O(1)$ virtual computation for unlimited scale (Billions, Trillions, Quadrillions+).
   - Core preference is persistently saved in SQLite `app_settings` across sessions.
 
 - **Autonomous Continuous Chaining Engine ("Auto")**:
@@ -42,12 +42,12 @@ The application generates alphanumeric sequences using Excel-style column progre
   - Clean state toggle: Switches to `⏹ Stop Auto` with active red indicator; clicking anytime stops cleanly without data loss.
   - Completely non-blocking with live cycle progress in status bar and badges.
 
-- **Main Sequence Generator & Spreadsheet Display (Up to 1,000,000,000 Entries)**:
+- **Main Sequence Generator & Spreadsheet Display (Unlimited Capacity — Billions, Trillions, Quadrillions+)**:
   - Accepts any valid starting value ending in alphabetic characters (e.g., `A1JAVRIP`, `A1A`, `A1Z`, `ABC123XYZ`).
   - Increments trailing letters using bijective base-26 Excel-style progression (`... X, Y, Z, AA, AB ... AZ, BA, BB ...`).
   - Preserves prefixes completely; numeric characters in prefixes are not incremented.
   - Handles rollover across single and multiple alphabetic positions cleanly.
-  - **1 Billion Entries Capacity with Zero Memory Overhead**: Employs `VirtualCodesSequence` with $O(1)$ dynamic calculation, allowing series up to **1,000,000,000 entries** using less than 1 KB of RAM.
+  - **Unlimited Entries Capacity with Zero Memory Overhead**: Employs arbitrary-precision `BigIntSpinBox` input (with `1T`, `100T`, `1Q` presets) and `VirtualCodesSequence` with $O(1)$ dynamic calculation, allowing series in the **Billions, Trillions, Quadrillions, and beyond** using less than 1 KB of RAM.
   - **Auto-Fill Next Starting Value ("Use Latest Sequence as Start")**: Prominent button located directly next to the "Save Generated Entries to Database" button that auto-fills the Starting Value field with the latest sequence entry for continuous batch chaining.
   - **Automatic Startup Database Loading**: Reopening the application automatically detects existing saved batches in the SQLite database and displays the entries in the spreadsheet table (with descending order and status indicators restored).
   - **Displays Only Latest 50 Entries**: Keeps the spreadsheet view focused and uncluttered, showing the final 50 generated entries with their exact sequence numbers (e.g., rows 999,999,951–1,000,000,000 for 1 billion entries), while preserving the full batch for database storage and export.
@@ -92,7 +92,7 @@ The application generates alphanumeric sequences using Excel-style column progre
     - Deduplicates repeated Mantra strings into a shared `mantras` table (~60% space reduction).
     - Automatically archives older batches into compact, self-contained SQLite chunk files (`chunks/series_chunk_0001.sqlite3`, etc.) once configurable batch-count (default 25,000) or file-size (default 10 MB) limits are reached.
     - Switch seamlessly between **Active Database** and any **Archived Chunk** inside the Database Viewer, or load batches from any chunk directly back into the main table.
-  - **O(1) Virtual Batch Inspector**: Double-click any batch (up to 1,000,000,000 entries) to inspect pages of 10,000 entries instantaneously, jump directly to any entry index (`#1`–`#1,000,000,000`), search, or stream exports to TXT/CSV with progress tracking.
+  - **O(1) Virtual Batch Inspector**: Double-click any batch (of any unlimited size — Billions, Trillions, Quadrillions+) to inspect pages of 10,000 entries instantaneously, jump directly to any entry index with `BigIntSpinBox`, search, or stream exports to TXT/CSV with progress tracking.
   - Search batches by ID, starting code, mantra text, or sequence; filter by starting code; sort by date, total entries, or starting code; delete batches safely with cascade confirmation.
 
 - **Export and Clipboard**:

@@ -51,7 +51,7 @@ from core.expression_formatter import (
     format_expression,
     validate_expression_template,
 )
-from core.sequence_generator import MAX_ENTRIES_LIMIT, split_start_code
+from core.sequence_generator import MAX_ENTRIES_LIMIT, format_scale_label, split_start_code
 from core.version import APP_DEVELOPER, APP_NAME, APP_VERSION, RELEASES_API_URL
 from database.database_manager import DatabaseManager
 from ui.about_dialog import AboutDialog, DocumentationDialog, resolve_asset_file
@@ -61,6 +61,7 @@ from ui.cpu_cores_dialog import CpuCoresDialog
 from ui.database_window import DatabaseWindow
 from ui.db_chunks_dialog import DbChunksDialog, _fmt_size
 from ui.fluent_widgets import (
+    BigIntSpinBox,
     CommandPaletteOverlay,
     ModularCard,
     NavigationRail,
@@ -352,28 +353,44 @@ class MainWindow(QMainWindow):
 
         count_col = QVBoxLayout()
         count_col.setSpacing(4)
-        count_lbl = QLabel("Number of Entries")
+        count_hdr = QHBoxLayout()
+        count_hdr.setSpacing(8)
+        count_lbl = QLabel("Number of Entries (Unlimited)")
         count_lbl.setObjectName("SectionHeader")
+        self.count_scale_lbl = QLabel("1,000")
+        self.count_scale_lbl.setObjectName("HeaderSubtitle")
+        count_hdr.addWidget(count_lbl)
+        count_hdr.addStretch()
+        count_hdr.addWidget(self.count_scale_lbl)
 
-        self.count_input = QSpinBox()
-        self.count_input.setRange(1, MAX_ENTRIES_LIMIT)
+        self.count_input = BigIntSpinBox()
+        self.count_input.setRange(1, None)
         self.count_input.setValue(1000)
         self.count_input.setSingleStep(100)
+        self.count_input.valueChanged.connect(
+            lambda v: self.count_scale_lbl.setText(format_scale_label(int(v)))
+        )
 
         count_bottom = QHBoxLayout()
-        count_bottom.setSpacing(6)
-        count_hint = QLabel("Quick presets:")
-        count_hint.setObjectName("HeaderSubtitle")
-        count_bottom.addWidget(count_hint)
-        for label_txt, val in (("1K", 1_000), ("10K", 10_000), ("100K", 100_000), ("1M", 1_000_000)):
+        count_bottom.setSpacing(4)
+        for label_txt, val in (
+            ("1K", 1_000),
+            ("100K", 100_000),
+            ("1M", 1_000_000),
+            ("1B", 1_000_000_000),
+            ("1T", 1_000_000_000_000),
+            ("100T", 100_000_000_000_000),
+            ("1Q", 1_000_000_000_000_000),
+        ):
             chip = QPushButton(label_txt)
             chip.setObjectName("PresetChipBtn")
             chip.setCursor(Qt.CursorShape.PointingHandCursor)
+            chip.setToolTip(f"Set count to {val:,} ({format_scale_label(val)})")
             chip.clicked.connect(lambda _chk=False, v=val: self.count_input.setValue(v))
             count_bottom.addWidget(chip)
         count_bottom.addStretch()
 
-        count_col.addWidget(count_lbl)
+        count_col.addLayout(count_hdr)
         count_col.addWidget(self.count_input)
         count_col.addLayout(count_bottom)
         params_row.addLayout(count_col, stretch=2)
@@ -906,7 +923,7 @@ class MainWindow(QMainWindow):
         cpu_card.body_layout.addLayout(preset_row)
 
         arch_note = QLabel(
-            "All sequence generation, virtual billion-row indexing, SQLite batch writes, database splitting, "
+            "All sequence generation, virtual trillion+/unlimited indexing, SQLite batch writes, database splitting, "
             "and TXT/CSV/JSONL exports execute inside isolated background QThread workers so the GUI never stalls."
         )
         arch_note.setObjectName("HeaderSubtitle")
@@ -931,8 +948,8 @@ class MainWindow(QMainWindow):
         )
         desc = QLabel(
             "High-speed mathematical series generator creating Knuth up-arrow or custom formatted expressions "
-            "(up to 1,000,000,000 entries per batch) with sharded SQLite storage, bounded automated continuous "
-            "looping, persistent Mantra association, and crisp Windows 11 Fluent ergonomics."
+            "(unlimited capacity — Billions, Trillions, Quadrillions & beyond) with sharded SQLite storage, "
+            "bounded automated continuous looping, persistent Mantra association, and crisp Windows 11 Fluent ergonomics."
         )
         desc.setWordWrap(True)
         desc.setObjectName("HeaderSubtitle")
@@ -1287,11 +1304,11 @@ class MainWindow(QMainWindow):
             self.start_input.setFocus()
             return
 
-        if count < 1 or count > MAX_ENTRIES_LIMIT:
+        if count < 1:
             QMessageBox.critical(
                 self,
                 "Invalid Entry Count",
-                f"Number of entries must be between 1 and {MAX_ENTRIES_LIMIT:,}.",
+                "Number of entries must be at least 1.",
             )
             self.count_input.setFocus()
             return
@@ -1302,7 +1319,7 @@ class MainWindow(QMainWindow):
         self.header_bar.header_state_badge.setText("Generating...")
         self.progress_bar.setVisible(True)
         self.cancel_worker_btn.setVisible(True)
-        self.progress_bar.setRange(0, count)
+        self.progress_bar.setRange(0, 1000)
         self.progress_bar.setValue(0)
         self._gen_started_at = time.perf_counter()
 
@@ -1337,9 +1354,15 @@ class MainWindow(QMainWindow):
             self.header_bar.header_state_badge.setText("Cancelled")
             self.status_bar.showMessage("Background operation cancelled cleanly.", 3000)
 
+    @staticmethod
+    def _scaled_permille(current: int, total: int) -> int:
+        if total <= 0:
+            return 0
+        return min(1000, max(0, (int(current) * 1000) // int(total)))
+
     def _on_generation_progress(self, current: int, total: int):
-        self.progress_bar.setValue(current)
-        self.results_badge.setText(f"Generating ({current:,}/{total:,})...")
+        self.progress_bar.setValue(self._scaled_permille(current, total))
+        self.results_badge.setText(f"Generating ({format_scale_label(current)}/{format_scale_label(total)})...")
 
     def _on_generation_finished(self, codes: List[str]):
         self.generate_btn.setEnabled(True)
@@ -1351,24 +1374,27 @@ class MainWindow(QMainWindow):
         self.table_model.set_codes(codes)
         total_count = self.table_model.totalRowCount()
         displayed_count = self.table_model.rowCount()
-        rate = int(total_count / elapsed)
-        self.perf_tile_throughput.set_value(f"{rate:,}/s")
+        elapsed_ms = max(1, int(elapsed * 1000))
+        rate = (total_count * 1000) // elapsed_ms
+        self.perf_tile_throughput.set_value(f"{format_scale_label(rate)}/s")
         if hasattr(self, "perf_sparkline"):
-            self.perf_sparkline.push_sample(float(rate))
+            capped_rate = float(min(rate, 10**18))
+            self.perf_sparkline.push_sample(capped_rate)
 
         last_seq = self.table_model.get_last_sequence() or ""
         start_code = self.table_model.get_starting_code() or ""
 
         self.current_batch_saved_id = None
+        scale_disp = format_scale_label(total_count)
         if total_count > displayed_count:
-            self.status_count.setText(f"Total: {total_count:,} (Spreadsheet: latest {displayed_count} descending)")
-            self.results_badge.setText(f"Showing latest {displayed_count} of {total_count:,} (Descending)")
+            self.status_count.setText(f"Total: {scale_disp} (Spreadsheet: latest {displayed_count} descending)")
+            self.results_badge.setText(f"Showing latest {displayed_count} of {scale_disp} (Descending)")
         else:
             self.status_count.setText(f"Entries: {total_count:,} (Descending)")
             self.results_badge.setText(f"{total_count:,} entries (Descending)")
 
-        self.header_bar.header_state_badge.setText(f"{total_count:,} Entries")
-        self.tile_entries.set_value(f"{total_count:,}")
+        self.header_bar.header_state_badge.setText(f"{scale_disp} Entries")
+        self.tile_entries.set_value(scale_disp)
         self.tile_latest.set_value(last_seq or "None")
 
         self.status_start.setText(f"Start: {start_code}")
@@ -1438,7 +1464,7 @@ class MainWindow(QMainWindow):
         self.save_btn.setEnabled(False)
         self.generate_btn.setEnabled(False)
         self.progress_bar.setVisible(True)
-        self.progress_bar.setRange(0, total_count)
+        self.progress_bar.setRange(0, 1000)
         self.progress_bar.setValue(0)
         self.results_badge.setText("Saving to database...")
         self.header_bar.header_state_badge.setText("Saving...")
@@ -1460,8 +1486,8 @@ class MainWindow(QMainWindow):
         self.save_worker.start()
 
     def _on_save_progress(self, saved: int, total: int):
-        self.progress_bar.setValue(saved)
-        self.results_badge.setText(f"Saving ({saved:,}/{total:,})...")
+        self.progress_bar.setValue(self._scaled_permille(saved, total))
+        self.results_badge.setText(f"Saving ({format_scale_label(saved)}/{format_scale_label(total)})...")
 
     def _on_save_finished(self, batch_id: int):
         self.save_btn.setEnabled(True)
@@ -2228,7 +2254,7 @@ class MainWindow(QMainWindow):
         self.export_jsonl_btn.setEnabled(False)
         self.progress_bar.setVisible(True)
         self.cancel_worker_btn.setVisible(True)
-        self.progress_bar.setRange(0, max(1, total))
+        self.progress_bar.setRange(0, 1000)
         self.progress_bar.setValue(0)
         self.results_badge.setText(f"Exporting {fmt.upper()}...")
 
@@ -2242,7 +2268,7 @@ class MainWindow(QMainWindow):
             parent=self,
         )
         self.export_worker.progress.connect(
-            lambda cur, tot: self.progress_bar.setValue(cur)
+            lambda cur, tot: self.progress_bar.setValue(self._scaled_permille(cur, tot))
         )
         self.export_worker.finished.connect(self._on_export_finished)
         self.export_worker.error.connect(self._on_export_error)

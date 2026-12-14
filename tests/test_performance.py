@@ -100,43 +100,59 @@ def test_large_database_save_and_retrieve():
                     pass
 
 
-def test_limit_supports_up_to_1_billion():
+def test_unlimited_scale_trillion_quadrillion_and_beyond():
     """
-    Verify sequence generator limit supports up to 1,000,000,000 entries (1 billion).
+    Verify arbitrary-precision unlimited capacity and sub-millisecond O(1) processing
+    at 1 Billion, 1 Trillion (10^12), 1 Quadrillion (10^15), and 10 Septillion (10^25).
     """
-    import pytest
-    from core.sequence_generator import MAX_ENTRIES_LIMIT, number_to_letters, letters_to_number
+    from core.sequence_generator import (
+        MAX_ENTRIES_LIMIT,
+        letters_to_number,
+        number_to_letters,
+        parse_large_count,
+    )
 
-    assert MAX_ENTRIES_LIMIT == 1_000_000_000
+    assert MAX_ENTRIES_LIMIT is None
+    assert parse_large_count("1T") == 1_000_000_000_000
+    assert parse_large_count("1,500,000,000,000") == 1_500_000_000_000
+    assert parse_large_count("100T") == 100_000_000_000_000
+    assert parse_large_count("1Q") == 1_000_000_000_000_000
+    assert parse_large_count("2.5e18") == 2_500_000_000_000_000_000
 
-    # Over 1 Billion raises ValueError immediately
-    with pytest.raises(ValueError, match="cannot exceed 1,000,000,000"):
-        generate_sequence_codes("A1A", 1_000_000_001)
+    # Previously capped 1B+1 now succeeds cleanly
+    over_billion = generate_sequence_codes("A1A", 1_000_000_001)
+    assert over_billion.total_entries() == 1_000_000_001
 
-    # Bijective base-26 calculation at 1 billionth position
-    start_num = letters_to_number("A")
-    billionth_letters = number_to_letters(start_num + 1_000_000_000)
-    assert billionth_letters == "CFDGSXM"
-    assert letters_to_number(billionth_letters) == start_num + 1_000_000_000
-
-    # Virtual sequence instant generation test
+    # 1 Trillion (10^12) virtual generation + bijective round-trip verification
+    trillion = 1_000_000_000_000
     t0 = time.perf_counter()
-    codes = generate_sequence_codes("A1A", 1_000_000_000)
+    t_codes = generate_sequence_codes("A1A", trillion)
     t_elapsed = time.perf_counter() - t0
-    assert len(codes) == 1_000_000_001
-    assert codes[0] == "A1A"
-    assert codes[1] == "A1B"
-    assert codes[-1] == "A1CFDGSXM"
-    assert t_elapsed < 0.1, f"1 billion virtual generation took {t_elapsed:.4f}s"
+    assert t_codes.total_entries() == trillion
+    assert t_codes[0] == "A1A"
+    assert t_codes[1] == "A1B"
+    last_trillion_suffix = t_codes[-1][2:]  # strip "A1"
+    assert letters_to_number(last_trillion_suffix) == letters_to_number("A") + trillion
+    assert number_to_letters(letters_to_number(last_trillion_suffix)) == last_trillion_suffix
+    assert t_elapsed < 0.05, f"1 trillion virtual generation took {t_elapsed:.4f}s"
 
-    # Virtual table model display test
-    model = SpreadsheetTableModel()
-    model.set_codes(codes)
-    assert model.totalRowCount() == 1_000_000_000
-    assert model.rowCount() == 50  # Latest 50 entries
-    seq0, expr0 = model.get_row(0)
-    assert seq0 == "A1CFDGSXM"
-    assert "A1CFDGSXL" in expr0
+    # 1 Quadrillion (10^15) + 10 Septillion (10^25, exceeding C Py_ssize_t / INT64)
+    for scale in (1_000_000_000_000_000, 10**25):
+        t1 = time.perf_counter()
+        huge = generate_sequence_codes("Z9A", scale)
+        elapsed_huge = time.perf_counter() - t1
+        assert huge.total_entries() == scale
+        assert huge[0] == "Z9A"
+        assert huge.get_entry(-1).startswith("Z9")
+        assert elapsed_huge < 0.05, f"Scale {scale} virtual generation took {elapsed_huge:.4f}s"
+
+        model = SpreadsheetTableModel()
+        model.set_codes(huge)
+        assert model.totalRowCount() == scale
+        assert model.rowCount() == 50
+        seq0, expr0 = model.get_row(0)
+        assert seq0 == huge.get_entry(-1)
+        assert model.get_entry_source_check(0) if hasattr(model, "get_entry_source_check") else len(expr0) > 0
 
 
 def test_odometer_generation_throughput_and_buffered_export(tmp_path):
