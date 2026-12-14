@@ -8,8 +8,73 @@ copy-to-clipboard formatting, and batch inspection.
 """
 
 from typing import Any, Dict, Generator, List, Optional, Tuple
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, QRect, Qt
+from PySide6.QtGui import QColor, QFont, QPainter, QPen
+from PySide6.QtWidgets import QStyledItemDelegate, QStyleOptionViewItem
 from core.expression_formatter import format_expression
+from ui.styles import DEFAULT_ACCENT, get_palette
+
+
+class SequenceCellDelegate(QStyledItemDelegate):
+    """
+    Renders Sequence code cells (col 0) in monospace with a crisp Windows 11 pill frame
+    and preserves full contrast during hover/selection.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._palette = get_palette("dark", DEFAULT_ACCENT)
+        self._mono_font = QFont("Cascadia Mono", 10)
+        self._mono_font.setStyleHint(QFont.StyleHint.Monospace)
+        self._mono_font.setBold(True)
+
+    def apply_theme(self, theme_mode: str, accent_key: str = DEFAULT_ACCENT) -> None:
+        self._palette = get_palette(theme_mode, accent_key)
+
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
+        if index.column() != 0:
+            super().paint(painter, option, index)
+            return
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        from PySide6.QtWidgets import QStyle
+        is_selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        if is_selected:
+            painter.fillRect(option.rect, QColor(self._palette["table_select_bg"]))
+
+        text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
+        pill_rect = QRect(
+            option.rect.x() + 6,
+            option.rect.y() + 4,
+            max(40, min(option.rect.width() - 12, len(text) * 9 + 22)),
+            max(18, option.rect.height() - 8),
+        )
+        pill_bg = (
+            QColor(self._palette["accent_solid"])
+            if is_selected
+            else QColor(self._palette["bg_surface_elevated"])
+        )
+        pill_border = (
+            QColor(self._palette["accent_primary"])
+            if is_selected
+            else QColor(self._palette["border_subtle"])
+        )
+        painter.setBrush(pill_bg)
+        painter.setPen(QPen(pill_border, 1))
+        painter.drawRoundedRect(pill_rect, 6, 6)
+
+        painter.setFont(self._mono_font)
+        painter.setPen(
+            QColor("#FFFFFF") if is_selected else QColor(self._palette["accent_primary"])
+        )
+        painter.drawText(
+            pill_rect,
+            Qt.AlignmentFlag.AlignCenter,
+            text,
+        )
+        painter.restore()
 
 
 class SpreadsheetTableModel(QAbstractTableModel):

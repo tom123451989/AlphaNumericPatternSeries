@@ -128,5 +128,21 @@ UI rendering stays strictly isolated from compute and disk I/O via `PySide6.QtCo
 - **`GenerationWorker`**: Generates single-core or multi-core (`ProcessPoolExecutor`) sequences and massive virtual ranges (`VirtualCodesSequence`, up to `1,000,000,000` entries) with bounded progress emissions.
 - **`DatabaseSaveWorker`**: Streams generated sequences into SQLite batches cleanly off the main thread.
 - **`DatabaseLoadWorker` & `DatabaseStatsWorker`**: Fetches paginated batch slices and database/chunk storage telemetry asynchronously.
-- **`SeriesExportWorker` & `BatchExportWorker`**: Streams full TXT/CSV exports off the GUI thread with real-time progress and cancellation support.
+- **`SeriesExportWorker` & `BatchExportWorker`**: Streams full TXT/CSV/JSONL exports with 1 MB buffered I/O off the GUI thread with real-time progress and cancellation support.
 - **`DatabaseSplitWorker`**: Splits oversized active SQLite files into archived chunks asynchronously.
+- **`StartupHydrationWorker`**: Hydrates latest database state and workspace notes off the main thread on launch.
+
+---
+
+## 6. v3.0 Next-Gen Fluent Extensions
+
+- **Windows 11 Backdrop**: Applies `DWMWA_USE_IMMERSIVE_DARK_MODE` plus `DWMWA_SYSTEMBACKDROP_TYPE` (Tabbed Mica / Mica fallback) on supported Windows 11 builds.
+- **User-Selectable Accent Swatches** (`accent_color` persisted in `app_settings`):
+  - **Azure Blue (Default)**: `#4CC2FF` / `#0078D4`
+  - **Emerald**: `#34D399` / `#059669`
+  - **Violet**: `#A78BFA` / `#7C3AED`
+  - **Amber**: `#FBBF24` / `#D97706`
+- **Non-Blocking Fluent Toasts (`ToastCard`)**: Bottom-right transient cards (`3.8s` auto-dismiss, up to 3 stacked) for routine confirmations (Save, Copy, Export, Mantra, Backup) with inline quick actions (`View DB`, `Open Folder`). Modal confirmations remain strictly for destructive deletes, duplicate overwrites, and critical errors.
+- **Command Palette (`Ctrl+K`, `CommandPalette`)**: Frameless modal quick-action switcher filtering views, accents, generation, exports, cloud sync, and tray actions.
+- **Sequence Monospace Badges & Throughput Sparkline**: `SequenceCellDelegate` highlights Sequence codes in rounded Cascadia Mono badges; `ThroughputSparkline` charts recent worker rates (`entries/sec`) on the Compute view.
+- **Dedicated System Tray Control**: Top Header **Tray** button minimizes to `QSystemTrayIcon` without hijacking standard window close behavior.

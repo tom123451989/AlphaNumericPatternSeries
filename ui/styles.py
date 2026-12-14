@@ -6,7 +6,97 @@ Implements the Windows 11 Precision Studio design system defined in DESIGN.md:
 - Strict 8px spatial rhythm, subtle 1px borders, and 8px/12px rounded corners
 """
 
-from typing import Dict
+from typing import Dict, Tuple
+
+
+ACCENT_PRESETS: Dict[str, Dict[str, Dict[str, str]]] = {
+    "azure": {
+        "label": "Azure Blue",
+        "dark": {
+            "accent_primary": "#4CC2FF",
+            "accent_solid": "#0078D4",
+            "accent_solid_hover": "#1886DF",
+            "accent_tint": "#173047",
+            "border_focus": "#4CC2FF",
+            "table_select_bg": "#153D5E",
+            "table_select_fg": "#F3F5F8",
+        },
+        "light": {
+            "accent_primary": "#0078D4",
+            "accent_solid": "#0078D4",
+            "accent_solid_hover": "#106EBE",
+            "accent_tint": "#E0F2FE",
+            "border_focus": "#0078D4",
+            "table_select_bg": "#E0F2FE",
+            "table_select_fg": "#0369A1",
+        },
+    },
+    "emerald": {
+        "label": "Emerald",
+        "dark": {
+            "accent_primary": "#34D399",
+            "accent_solid": "#059669",
+            "accent_solid_hover": "#10B981",
+            "accent_tint": "#113A2F",
+            "border_focus": "#34D399",
+            "table_select_bg": "#114436",
+            "table_select_fg": "#ECFDF5",
+        },
+        "light": {
+            "accent_primary": "#059669",
+            "accent_solid": "#059669",
+            "accent_solid_hover": "#047857",
+            "accent_tint": "#D1FAE5",
+            "border_focus": "#059669",
+            "table_select_bg": "#D1FAE5",
+            "table_select_fg": "#065F46",
+        },
+    },
+    "violet": {
+        "label": "Violet",
+        "dark": {
+            "accent_primary": "#A78BFA",
+            "accent_solid": "#7C3AED",
+            "accent_solid_hover": "#8B5CF6",
+            "accent_tint": "#2A1F47",
+            "border_focus": "#A78BFA",
+            "table_select_bg": "#362761",
+            "table_select_fg": "#F5F3FF",
+        },
+        "light": {
+            "accent_primary": "#7C3AED",
+            "accent_solid": "#7C3AED",
+            "accent_solid_hover": "#6D28D9",
+            "accent_tint": "#EDE9FE",
+            "border_focus": "#7C3AED",
+            "table_select_bg": "#EDE9FE",
+            "table_select_fg": "#5B21B6",
+        },
+    },
+    "amber": {
+        "label": "Amber",
+        "dark": {
+            "accent_primary": "#FBBF24",
+            "accent_solid": "#D97706",
+            "accent_solid_hover": "#F59E0B",
+            "accent_tint": "#3D2B10",
+            "border_focus": "#FBBF24",
+            "table_select_bg": "#4B3513",
+            "table_select_fg": "#FFFBEB",
+        },
+        "light": {
+            "accent_primary": "#D97706",
+            "accent_solid": "#D97706",
+            "accent_solid_hover": "#B45309",
+            "accent_tint": "#FEF3C7",
+            "border_focus": "#D97706",
+            "table_select_bg": "#FEF3C7",
+            "table_select_fg": "#92400E",
+        },
+    },
+}
+
+DEFAULT_ACCENT = "azure"
 
 
 DARK_PALETTE: Dict[str, str] = {
@@ -622,6 +712,115 @@ QSlider::handle:horizontal {{
     margin: -6px 0;
     border-radius: 8px;
 }}
+
+/* v3.0 Fluent Toasts, Command Palette, Sparkline & Mini Actions */
+QFrame#ToastCard {{
+    background-color: {p['bg_surface_elevated']};
+    border: 1px solid {p['border_control']};
+    border-radius: 10px;
+}}
+
+QFrame#ToastCard QLabel {{
+    background-color: transparent;
+}}
+
+QPushButton#ToastActionBtn {{
+    background-color: {p['accent_tint']};
+    color: {p['accent_primary']};
+    border: 1px solid {p['accent_solid']};
+    border-radius: 6px;
+    padding: 4px 10px;
+    min-height: 24px;
+    font-size: 12px;
+    font-weight: 600;
+}}
+
+QPushButton#ToastActionBtn:hover {{
+    background-color: {p['accent_solid']};
+    color: #FFFFFF;
+}}
+
+QPushButton#ToastCloseBtn {{
+    background-color: transparent;
+    color: {p['text_muted']};
+    border: none;
+    border-radius: 4px;
+    padding: 2px 6px;
+    min-height: 20px;
+    font-weight: 700;
+}}
+
+QPushButton#ToastCloseBtn:hover {{
+    background-color: {p['bg_surface_hover']};
+    color: {p['text_primary']};
+}}
+
+QFrame#CommandPalette {{
+    background-color: {p['bg_surface']};
+    border: 1px solid {p['border_control']};
+    border-radius: 12px;
+}}
+
+QFrame#CommandPalette QLabel {{
+    background-color: transparent;
+}}
+
+QLineEdit#CommandSearchInput {{
+    background-color: {p['bg_surface_elevated']};
+    border: 1px solid {p['border_control']};
+    border-radius: 8px;
+    padding: 8px 12px;
+    font-size: 14px;
+    color: {p['text_primary']};
+}}
+
+QLineEdit#CommandSearchInput:focus {{
+    border: 1px solid {p['border_focus']};
+}}
+
+QListWidget#CommandList {{
+    background-color: {p['bg_surface']};
+    border: none;
+    outline: none;
+}}
+
+QListWidget#CommandList::item {{
+    padding: 8px 12px;
+    border-radius: 6px;
+    color: {p['text_primary']};
+}}
+
+QListWidget#CommandList::item:selected {{
+    background-color: {p['accent_tint']};
+    color: {p['accent_primary']};
+}}
+
+QListWidget#CommandList::item:hover:!selected {{
+    background-color: {p['bg_surface_hover']};
+}}
+
+QPushButton#MiniCopyBtn {{
+    background-color: {p['bg_surface_elevated']};
+    color: {p['text_primary']};
+    border: 1px solid {p['border_control']};
+    border-radius: 6px;
+    padding: 4px 10px;
+    min-height: 26px;
+    font-size: 12px;
+    font-weight: 600;
+}}
+
+QPushButton#MiniCopyBtn:hover {{
+    background-color: {p['bg_surface_hover']};
+    border-color: {p['accent_primary']};
+    color: {p['accent_primary']};
+}}
+
+QFrame#SparklineCard {{
+    background-color: {p['bg_surface_elevated']};
+    border: 1px solid {p['border_subtle']};
+    border-radius: 8px;
+}}
 """
 
 
@@ -657,30 +856,41 @@ def resolve_theme_mode(theme_mode: str = "dark") -> str:
     return "light" if mode == "light" else "dark"
 
 
-def get_palette(theme_mode: str = "dark") -> Dict[str, str]:
+def resolve_accent_key(accent_key: str = DEFAULT_ACCENT) -> str:
+    key = (accent_key or DEFAULT_ACCENT).lower().strip()
+    return key if key in ACCENT_PRESETS else DEFAULT_ACCENT
+
+
+def get_palette(theme_mode: str = "dark", accent_key: str = DEFAULT_ACCENT) -> Dict[str, str]:
     """
-    Return the concrete token dictionary for 'dark', 'light', or 'system'.
+    Return the concrete token dictionary for 'dark', 'light', or 'system'
+    merged with the chosen accent preset ('azure', 'emerald', 'violet', 'amber').
     """
     resolved = resolve_theme_mode(theme_mode)
-    return LIGHT_PALETTE if resolved == "light" else DARK_PALETTE
+    base = dict(LIGHT_PALETTE if resolved == "light" else DARK_PALETTE)
+    acc = ACCENT_PRESETS[resolve_accent_key(accent_key)][resolved]
+    base.update(acc)
+    return base
 
 
-_STYLESHEET_CACHE: Dict[str, str] = {}
+_STYLESHEET_CACHE: Dict[Tuple[str, str], str] = {}
 
 
-def get_stylesheet(theme_mode: str = "dark") -> str:
+def get_stylesheet(theme_mode: str = "dark", accent_key: str = DEFAULT_ACCENT) -> str:
     """
-    Get QSS stylesheet for given theme: 'dark' (primary), 'light', or 'system'.
-    Built on demand once QApplication exists and cached per resolved mode.
+    Get QSS stylesheet for given theme and accent preset.
+    Built on demand once QApplication exists and cached per (resolved_mode, accent).
     """
     from PySide6.QtWidgets import QApplication
 
     resolved = resolve_theme_mode(theme_mode)
-    if QApplication.instance() is not None and resolved in _STYLESHEET_CACHE:
-        return _STYLESHEET_CACHE[resolved]
-    qss = _build_stylesheet(LIGHT_PALETTE if resolved == "light" else DARK_PALETTE)
+    acc_key = resolve_accent_key(accent_key)
+    cache_key = (resolved, acc_key)
+    if QApplication.instance() is not None and cache_key in _STYLESHEET_CACHE:
+        return _STYLESHEET_CACHE[cache_key]
+    qss = _build_stylesheet(get_palette(resolved, acc_key))
     if QApplication.instance() is not None:
-        _STYLESHEET_CACHE[resolved] = qss
+        _STYLESHEET_CACHE[cache_key] = qss
     return qss
 
 
@@ -739,6 +949,18 @@ def apply_windows_titlebar_theme(widget, theme_mode: str = "dark") -> None:
                 wintypes.DWORD(attr),
                 ctypes.byref(val),
                 ctypes.sizeof(val),
+            )
+            if res == 0:
+                break
+
+        # DWMWA_SYSTEMBACKDROP_TYPE (38): 4 = Tabbed Mica, 2 = Mica (Win11 22H2+)
+        for backdrop_val in (4, 2):
+            bval = ctypes.c_int(backdrop_val)
+            res = dwmapi.DwmSetWindowAttribute(
+                wintypes.HWND(hwnd),
+                wintypes.DWORD(38),
+                ctypes.byref(bval),
+                ctypes.sizeof(bval),
             )
             if res == 0:
                 break

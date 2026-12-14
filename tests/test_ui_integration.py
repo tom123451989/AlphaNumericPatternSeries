@@ -818,8 +818,8 @@ def test_background_series_export_worker(qapp, tmp_path, monkeypatch):
 
 def test_v2_version_dark_docs_templates_jsonl_and_bounded_auto(qapp, tmp_path, monkeypatch):
     """
-    Verify v2.0.0 upgrades:
-    - Single-source APP_VERSION ('2.0.0')
+    Verify core & v3.0 version parity:
+    - Single-source APP_VERSION ('3.0.0')
     - Dark-mode adapted DocumentationDialog
     - Custom expression templates synced with SpreadsheetTableModel & SQLite
     - Streaming JSONL export off the GUI thread
@@ -831,7 +831,7 @@ def test_v2_version_dark_docs_templates_jsonl_and_bounded_auto(qapp, tmp_path, m
     from core.version import APP_VERSION
     from ui.about_dialog import AboutDialog, DocumentationDialog
 
-    assert APP_VERSION == "2.0.0"
+    assert APP_VERSION == "3.0.0"
 
     db_path = str(tmp_path / "v2_features_test.sqlite3")
     db_mgr = DatabaseManager(db_path=db_path)
@@ -840,7 +840,7 @@ def test_v2_version_dark_docs_templates_jsonl_and_bounded_auto(qapp, tmp_path, m
     # Dark documentation dialog styling
     about = AboutDialog(parent=window)
     doc = DocumentationDialog(parent=about)
-    assert "v2.0.0" in doc.browser.toPlainText()
+    assert "v3.0.0" in doc.browser.toPlainText()
     assert "#1E222B" in doc.browser.styleSheet() or "#1e222b" in doc.browser.styleSheet().lower()
     doc.close()
     about.close()
@@ -961,4 +961,84 @@ def test_v2_embedded_database_search_delete_and_release_worker(qapp, tmp_path, m
     assert results[0]["update_available"] is True
     assert results[0]["latest_tag"] == "v9.9.9"
 
+    window.close()
+
+
+def test_v3_accent_toasts_command_palette_sparkline_tray_and_async_hydration(qapp, tmp_path, monkeypatch):
+    """
+    Verify v3.0.0 features:
+    - Multi-accent switching ('azure', 'emerald', 'violet', 'amber') persisted to SQLite
+    - Fluent ToastManager stacked notifications with auto-cap and action dismissal
+    - CommandPaletteOverlay filtering & execution
+    - ThroughputSparkline recording worker rates
+    - Preview quick copy button + SequenceCellDelegate
+    - Asynchronous StartupHydrationWorker populating batches off the main thread
+    - Separate minimize_to_tray & restore_from_tray controls
+    """
+    from PySide6.QtGui import QGuiApplication
+    from ui.fluent_widgets import CommandPaletteOverlay
+
+    db_path = str(tmp_path / "v3_features.sqlite3")
+    db_mgr = DatabaseManager(db_path=db_path)
+    db_mgr.save_batch(
+        starting_code="V3TEST1A",
+        requested_entries=3,
+        first_sequence="V3TEST1B",
+        last_sequence="V3TEST1D",
+        entries_data=[
+            (1, "V3TEST1B", "V3TEST1A^"),
+            (2, "V3TEST1C", "V3TEST1B^"),
+            (3, "V3TEST1D", "V3TEST1C^"),
+        ],
+        mantra_text="V3Hydrated",
+    )
+
+    window = MainWindow(db_manager=db_mgr, async_hydration=True)
+    if window.hydration_worker:
+        wait_for_worker(window.hydration_worker)
+    qapp.processEvents()
+    assert window.table_model.totalRowCount() == 3
+    assert window.mantra_input.text() == "V3Hydrated"
+
+    # Accent switching persistence
+    emerald_idx = window.accent_combo.findData("emerald")
+    assert emerald_idx >= 0
+    window.accent_combo.setCurrentIndex(emerald_idx)
+    assert window.current_accent == "emerald"
+    assert db_mgr.get_setting("accent_color") == "emerald"
+
+    # Live preview copy -> Fluent toast (spy clipboard setText so headless CI doesn't depend on OS clipboard)
+    copied = []
+    cb = QGuiApplication.clipboard()
+    monkeypatch.setattr(cb, "setText", copied.append)
+    window._copy_preview_formula()
+    assert copied and "V3TEST1A" in copied[0]
+    assert len(window.toast_manager.toasts) >= 1
+
+    # Generate series -> Sparkline records throughput sample
+    before_samples = len(window.perf_sparkline.samples())
+    window.start_input.setText("RUN3A")
+    window.count_input.setValue(25)
+    window.generate_series()
+    if window.generation_worker:
+        wait_for_worker(window.generation_worker)
+    assert len(window.perf_sparkline.samples()) == before_samples + 1
+
+    # Command palette filtering & action dispatch
+    executed = []
+    palette_dlg = CommandPaletteOverlay(
+        [
+            ("Switch to Violet Accent", "Accent", lambda: executed.append("violet")),
+            ("Export Full CSV", "Export", lambda: executed.append("csv")),
+        ],
+        parent=window,
+    )
+    palette_dlg.search_input.setText("violet")
+    assert palette_dlg.list_widget.count() == 1
+    palette_dlg._execute_selected()
+    assert executed == ["violet"]
+
+    # Tray control safety (works cleanly even in offscreen mode without tray daemon)
+    window.minimize_to_tray()
+    window.restore_from_tray()
     window.close()

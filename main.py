@@ -59,7 +59,7 @@ def main():
     # Initialize SQLite database and launch main window
     try:
         db_manager = DatabaseManager()
-        window = MainWindow(db_manager=db_manager)
+        window = MainWindow(db_manager=db_manager, async_hydration=True)
         if app_icon:
             window.setWindowIcon(app_icon)
         window.show()

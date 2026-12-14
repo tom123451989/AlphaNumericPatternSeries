@@ -137,3 +137,36 @@ def test_limit_supports_up_to_1_billion():
     seq0, expr0 = model.get_row(0)
     assert seq0 == "A1CFDGSXM"
     assert "A1CFDGSXL" in expr0
+
+
+def test_odometer_generation_throughput_and_buffered_export(tmp_path):
+    """Verify v3.0 in-place bytearray odometer generation speed and 1 MB buffered CSV export."""
+    import csv
+
+    t0 = time.perf_counter()
+    codes = generate_sequence_codes("V3PERF1AA", 100_000)
+    gen_elapsed = time.perf_counter() - t0
+    assert len(codes) == 100_001
+    assert codes[0] == "V3PERF1AA"
+    assert codes[1] == "V3PERF1AB"
+    assert gen_elapsed < 1.5, f"100k odometer generation took {gen_elapsed:.3f}s"
+
+    # Buffered CSV write sanity
+    out_csv = str(tmp_path / "perf_export.csv")
+    model = SpreadsheetTableModel()
+    model.set_codes(codes)
+    with open(out_csv, "w", newline="", encoding="utf-8", buffering=1024 * 1024) as f:
+        writer = csv.writer(f)
+        writer.writerow(["Entry #", "Sequence", "Formatted Expression"])
+        batch = []
+        for idx, seq, expr in model.iter_entries():
+            batch.append((idx, seq, expr))
+            if len(batch) >= 4096:
+                writer.writerows(batch)
+                batch.clear()
+        if batch:
+            writer.writerows(batch)
+
+    with open(out_csv, "r", encoding="utf-8") as f:
+        lines = sum(1 for _ in f)
+    assert lines == 100_001

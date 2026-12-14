@@ -638,7 +638,7 @@ class InstallerWindow(QMainWindow):
         chk_row.addStretch()
         drawer_layout.addLayout(chk_row)
 
-        self.retain_db_chk = QCheckBox("Retain existing database & saved batches (Recommended)")
+        self.retain_db_chk = QCheckBox("Retain existing database and saved batches (Recommended)")
         self.retain_db_chk.setChecked(True)
         self.retain_db_chk.setMinimumHeight(22)
         self.retain_db_chk.setVisible(existing_database_exists())

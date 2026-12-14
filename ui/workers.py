@@ -7,7 +7,13 @@ and bulk database read/write transactions.
 
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from PySide6.QtCore import QThread, Signal
-from core.sequence_generator import generate_sequence_codes, split_start_code, letters_to_number, number_to_letters
+from core.sequence_generator import (
+    _odometer_next,
+    generate_sequence_codes,
+    letters_to_number,
+    number_to_letters,
+    split_start_code,
+)
 from database.database_manager import DatabaseManager
 
 
@@ -93,16 +99,18 @@ class GenerationWorker(QThread):
                 self.finished.emit(codes)
                 return
 
-            # Single-core generation
+            # Single-core fast in-place odometer generation
+            buf = bytearray(suffix, "ascii")
             codes = [f"{prefix}{suffix}"]
+            append = codes.append
             report_interval = max(1000, total // 50)
 
             for i in range(1, total + 1):
                 if self._is_cancelled:
                     return
 
-                next_letters = number_to_letters(start_num + i)
-                codes.append(f"{prefix}{next_letters}")
+                _odometer_next(buf)
+                append(f"{prefix}{buf.decode('ascii')}")
 
                 if i % report_interval == 0 or i == total:
                     self.progress.emit(i, total)
@@ -242,32 +250,45 @@ class BatchExportWorker(QThread):
             total = self.batch.get("requested_entries", 0)
             written = 0
             report_step = max(2_000, min(50_000, total // 100 or 1))
+            io_buf_bytes = 1024 * 1024
 
             if self.fmt == "csv":
-                with open(self.file_path, "w", encoding="utf-8-sig", newline="") as f:
+                with open(self.file_path, "w", encoding="utf-8-sig", newline="", buffering=io_buf_bytes) as f:
                     writer = csv.writer(f)
                     writer.writerow(["Sequence", "Formatted Expression"])
+                    rows_batch = []
                     for k, seq, expr in self.db_manager.iter_batch_entries(batch_id):
                         if self._is_cancelled:
                             break
-                        writer.writerow([seq, expr])
+                        rows_batch.append((seq, expr))
                         written = k
+                        if len(rows_batch) >= 4096:
+                            writer.writerows(rows_batch)
+                            rows_batch.clear()
                         if k % report_step == 0 or k == total:
                             self.progress.emit(k, total)
+                    if rows_batch and not self._is_cancelled:
+                        writer.writerows(rows_batch)
             else:
-                with open(self.file_path, "w", encoding="utf-8") as f:
+                with open(self.file_path, "w", encoding="utf-8", buffering=io_buf_bytes) as f:
                     f.write(
                         f"Batch #{batch_id} - Starting Value: {self.batch.get('starting_code', '')}\n"
                     )
                     f.write("Sequence\tFormatted Expression\n")
                     f.write("=" * 100 + "\n")
+                    lines_batch = []
                     for k, seq, expr in self.db_manager.iter_batch_entries(batch_id):
                         if self._is_cancelled:
                             break
-                        f.write(f"{seq}\t{expr}\n")
+                        lines_batch.append(f"{seq}\t{expr}")
                         written = k
+                        if len(lines_batch) >= 4096:
+                            f.write("\n".join(lines_batch) + "\n")
+                            lines_batch.clear()
                         if k % report_step == 0 or k == total:
                             self.progress.emit(k, total)
+                    if lines_batch and not self._is_cancelled:
+                        f.write("\n".join(lines_batch) + "\n")
 
             self.finished.emit(written, self.file_path)
         except Exception as exc:
@@ -353,38 +374,45 @@ class SeriesExportWorker(QThread):
         try:
             written = 0
             step = max(2_000, min(50_000, (self.total // 100) or 1))
+            io_buf_bytes = 1024 * 1024
+            chunk_lines: List[str] = []
+
             if self.fmt == "csv":
-                with open(self.file_path, "w", encoding="utf-8-sig", newline="") as f:
+                with open(self.file_path, "w", encoding="utf-8-sig", newline="", buffering=io_buf_bytes) as f:
                     writer = csv.writer(f)
                     writer.writerow(["Sequence", "Formatted Expression"])
+                    rows_batch = []
                     for entry_num, seq, expr in self.entries_iter:
                         if self._is_cancelled:
                             break
-                        writer.writerow([seq, expr])
+                        rows_batch.append((seq, expr))
                         written = entry_num
+                        if len(rows_batch) >= 4096:
+                            writer.writerows(rows_batch)
+                            rows_batch.clear()
                         if entry_num % step == 0 or entry_num == self.total:
                             self.progress.emit(entry_num, self.total)
+                    if rows_batch and not self._is_cancelled:
+                        writer.writerows(rows_batch)
             elif self.fmt == "jsonl":
-                with open(self.file_path, "w", encoding="utf-8") as f:
+                dumps = json.dumps
+                with open(self.file_path, "w", encoding="utf-8", buffering=io_buf_bytes) as f:
                     for entry_num, seq, expr in self.entries_iter:
                         if self._is_cancelled:
                             break
-                        f.write(
-                            json.dumps(
-                                {
-                                    "entry": entry_num,
-                                    "sequence": seq,
-                                    "expression": expr,
-                                },
-                                ensure_ascii=False,
-                            )
-                            + "\n"
+                        chunk_lines.append(
+                            dumps({"entry": entry_num, "sequence": seq, "expression": expr}, ensure_ascii=False)
                         )
                         written = entry_num
+                        if len(chunk_lines) >= 4096:
+                            f.write("\n".join(chunk_lines) + "\n")
+                            chunk_lines.clear()
                         if entry_num % step == 0 or entry_num == self.total:
                             self.progress.emit(entry_num, self.total)
+                    if chunk_lines and not self._is_cancelled:
+                        f.write("\n".join(chunk_lines) + "\n")
             else:
-                with open(self.file_path, "w", encoding="utf-8") as f:
+                with open(self.file_path, "w", encoding="utf-8", buffering=io_buf_bytes) as f:
                     f.write(f"AlphaNumeric Pattern Series - Starting Value: {self.start_val}\n")
                     if self.mantra:
                         f.write(f"Mantra or Doc Text: {self.mantra}\n")
@@ -394,10 +422,15 @@ class SeriesExportWorker(QThread):
                     for entry_num, seq, expr in self.entries_iter:
                         if self._is_cancelled:
                             break
-                        f.write(f"{seq}\t{expr}\n")
+                        chunk_lines.append(f"{seq}\t{expr}")
                         written = entry_num
+                        if len(chunk_lines) >= 4096:
+                            f.write("\n".join(chunk_lines) + "\n")
+                            chunk_lines.clear()
                         if entry_num % step == 0 or entry_num == self.total:
                             self.progress.emit(entry_num, self.total)
+                    if chunk_lines and not self._is_cancelled:
+                        f.write("\n".join(chunk_lines) + "\n")
 
             if not self._is_cancelled:
                 self.finished.emit(written, self.file_path, self.fmt)
@@ -658,6 +691,35 @@ class CloudDownloadWorker(QThread):
                     os.remove(temp_path)
             except Exception:
                 pass
+            self.error.emit(str(exc))
+
+
+class StartupHydrationWorker(QThread):
+    """
+    Non-blocking startup worker that loads the most recent database batch
+    and saved notes off the GUI thread so MainWindow renders immediately.
+    """
+
+    finished = Signal(dict)  # {"batch": ..., "codes": ..., "notes": ...}
+    error = Signal(str)
+
+    def __init__(self, db_manager: DatabaseManager, parent=None):
+        super().__init__(parent)
+        self.db_manager = db_manager
+
+    def run(self):
+        try:
+            notes = self.db_manager.get_notes()
+            latest_batch = self.db_manager.get_latest_batch()
+            codes = None
+            if latest_batch:
+                codes = self.db_manager.load_batch_codes(latest_batch["id"])
+            self.finished.emit({
+                "batch": latest_batch,
+                "codes": codes,
+                "notes": notes,
+            })
+        except Exception as exc:
             self.error.emit(str(exc))
 
 

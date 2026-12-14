@@ -18,7 +18,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import QModelIndex, QSize, Qt, QTimer, QUrl
-from PySide6.QtGui import QDesktopServices, QFont, QGuiApplication, QKeySequence, QShortcut
+from PySide6.QtGui import QAction, QDesktopServices, QFont, QGuiApplication, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
@@ -38,6 +39,7 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QStackedWidget,
     QStatusBar,
+    QSystemTrayIcon,
     QTableView,
     QVBoxLayout,
     QWidget,
@@ -58,12 +60,27 @@ from ui.cloud_sync_dialog import CloudSyncDialog
 from ui.cpu_cores_dialog import CpuCoresDialog
 from ui.database_window import DatabaseWindow
 from ui.db_chunks_dialog import DbChunksDialog, _fmt_size
-from ui.fluent_widgets import ModularCard, NavigationRail, TelemetryTile, TopHeaderBar
+from ui.fluent_widgets import (
+    CommandPaletteOverlay,
+    ModularCard,
+    NavigationRail,
+    TelemetryTile,
+    ThroughputSparkline,
+    ToastManager,
+    TopHeaderBar,
+)
 from ui.icons import render_svg_icon
 from ui.import_dialog import ImportDatabaseDialog
 from ui.notes_window import NotesWindow
-from ui.styles import apply_windows_titlebar_theme, get_palette, get_stylesheet
-from ui.table_models import BatchSummaryTableModel, SpreadsheetTableModel
+from ui.styles import (
+    ACCENT_PRESETS,
+    DEFAULT_ACCENT,
+    apply_windows_titlebar_theme,
+    get_palette,
+    get_stylesheet,
+    resolve_accent_key,
+)
+from ui.table_models import BatchSummaryTableModel, SequenceCellDelegate, SpreadsheetTableModel
 from ui.workers import (
     CloudBackupWorker,
     DatabaseSaveWorker,
@@ -71,6 +88,7 @@ from ui.workers import (
     GenerationWorker,
     ReleaseCheckWorker,
     SeriesExportWorker,
+    StartupHydrationWorker,
 )
 
 
@@ -80,9 +98,10 @@ class MainWindow(QMainWindow):
     modular content cards, and background-isolated worker execution.
     """
 
-    def __init__(self, db_manager: Optional[DatabaseManager] = None):
+    def __init__(self, db_manager: Optional[DatabaseManager] = None, async_hydration: bool = False):
         super().__init__()
         self.db_manager = db_manager or DatabaseManager()
+        self._async_hydration = async_hydration
 
         self.setWindowTitle("AlphaNumeric Pattern Series Generator")
         self.resize(1260, 860)
@@ -91,6 +110,8 @@ class MainWindow(QMainWindow):
         # State tracking (Dark mode primary by default per DESIGN.md)
         saved_theme = self.db_manager.get_setting("theme_mode", default="dark")
         self.current_theme: str = saved_theme if saved_theme in ("dark", "light", "system") else "dark"
+        saved_accent = self.db_manager.get_setting("accent_color", default=DEFAULT_ACCENT)
+        self.current_accent: str = resolve_accent_key(saved_accent)
         self.current_batch_saved_id: Optional[int] = None
         self.generation_worker: Optional[GenerationWorker] = None
         self.save_worker: Optional[DatabaseSaveWorker] = None
@@ -98,6 +119,8 @@ class MainWindow(QMainWindow):
         self.db_stats_worker: Optional[DatabaseStatsWorker] = None
         self.release_worker: Optional[ReleaseCheckWorker] = None
         self.cloud_backup_worker: Optional[CloudBackupWorker] = None
+        self.hydration_worker: Optional[StartupHydrationWorker] = None
+        self.tray_icon: Optional[QSystemTrayIcon] = None
         self.notes_window: Optional[NotesWindow] = None
         self._gen_started_at: float = 0.0
         self._last_cloud_mirror_time: float = 0.0
@@ -148,16 +171,23 @@ class MainWindow(QMainWindow):
         self._embedded_db_model = BatchSummaryTableModel(self)
 
         self._init_ui()
-        self._sync_theme_controls(self.current_theme)
+        self.toast_manager = ToastManager(self)
+        self._init_tray_icon()
+        self._sync_theme_controls(self.current_theme, self.current_accent)
         self._set_theme(self.current_theme, persist=False)
         self._update_preview()
-        self._load_existing_database_state()
-        self._load_embedded_notes()
+
+        if self._async_hydration:
+            self._start_async_hydration()
+        else:
+            self._load_existing_database_state()
+            self._load_embedded_notes()
 
         # Keyboard shortcuts
         QShortcut(QKeySequence("Ctrl+C"), self, self._on_copy_shortcut)
         QShortcut(QKeySequence("Return"), self, self._on_return_pressed)
         QShortcut(QKeySequence("Ctrl+B"), self, self.nav_rail.toggle_collapsed)
+        QShortcut(QKeySequence("Ctrl+K"), self, self.open_command_palette)
 
     # ------------------------------------------------------------------
     # Shell Construction
@@ -173,12 +203,18 @@ class MainWindow(QMainWindow):
         # 1. Fixed 56px Top Header Bar
         self.header_bar = TopHeaderBar(self)
         self.theme_combo = self.header_bar.theme_combo
+        self.accent_combo = self.header_bar.accent_combo
         self.theme_toggle_btn = self.header_bar.theme_toggle_btn
+        self.cmd_palette_btn = self.header_bar.cmd_palette_btn
+        self.tray_btn = self.header_bar.tray_btn
         self.sound_btn = self.header_bar.sound_btn
         self.about_btn = self.header_bar.about_btn
 
         self.theme_combo.currentIndexChanged.connect(self._on_theme_changed)
+        self.accent_combo.currentIndexChanged.connect(self._on_accent_changed)
         self.theme_toggle_btn.clicked.connect(self.toggle_dark_light_theme)
+        self.cmd_palette_btn.clicked.connect(self.open_command_palette)
+        self.tray_btn.clicked.connect(self.minimize_to_tray)
         self.sound_btn.clicked.connect(self.toggle_sound)
         self.about_btn.clicked.connect(self.open_about_dialog)
         self._update_sound_btn_text()
@@ -452,6 +488,13 @@ class MainWindow(QMainWindow):
         self.preview_badge = QLabel("Live Formula")
         self.preview_badge.setObjectName("BadgeLabel")
         preview_hdr.addWidget(self.preview_badge)
+
+        self.preview_copy_btn = QPushButton("Copy")
+        self.preview_copy_btn.setObjectName("MiniCopyBtn")
+        self.preview_copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.preview_copy_btn.setToolTip("Copy live preview formula to clipboard")
+        self.preview_copy_btn.clicked.connect(self._copy_preview_formula)
+        preview_hdr.addWidget(self.preview_copy_btn)
         preview_layout.addLayout(preview_hdr)
 
         self.preview_text = QLabel()
@@ -533,6 +576,8 @@ class MainWindow(QMainWindow):
 
         self.table_view = QTableView()
         self.table_view.setModel(self.table_model)
+        self.sequence_delegate = SequenceCellDelegate(self.table_view)
+        self.table_view.setItemDelegateForColumn(0, self.sequence_delegate)
         self.table_view.setShowGrid(True)
         self.table_view.setAlternatingRowColors(False)
         self.table_view.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
@@ -807,6 +852,9 @@ class MainWindow(QMainWindow):
         tiles.addWidget(self.perf_tile_throughput)
         cpu_card.body_layout.addLayout(tiles)
 
+        self.perf_sparkline = ThroughputSparkline()
+        cpu_card.body_layout.addWidget(self.perf_sparkline)
+
         slider_row = QHBoxLayout()
         slider_row.setSpacing(12)
         lbl = QLabel("Dedicated Parallel Cores:")
@@ -953,36 +1001,119 @@ class MainWindow(QMainWindow):
             self.perf_tile_active.set_value(str(self.cpu_cores))
             self.perf_tile_auto.set_value(str(self.auto_cycles_completed))
 
-    def _sync_theme_controls(self, theme_mode: str) -> None:
+    def _sync_theme_controls(self, theme_mode: str, accent_key: Optional[str] = None) -> None:
         index_map = {"light": 0, "dark": 1, "system": 2}
         target_idx = index_map.get(theme_mode, 1)
         self.theme_combo.blockSignals(True)
         self.theme_combo.setCurrentIndex(target_idx)
         self.theme_combo.blockSignals(False)
 
+        if accent_key is not None and hasattr(self, "accent_combo"):
+            resolved_acc = resolve_accent_key(accent_key)
+            self.accent_combo.blockSignals(True)
+            for idx in range(self.accent_combo.count()):
+                if self.accent_combo.itemData(idx) == resolved_acc:
+                    self.accent_combo.setCurrentIndex(idx)
+                    break
+            self.accent_combo.blockSignals(False)
+
     def _set_theme(self, theme_mode: str, persist: bool = True):
         self.current_theme = theme_mode
         if persist:
             self.db_manager.set_setting("theme_mode", theme_mode)
-        qss = get_stylesheet(theme_mode)
+        qss = get_stylesheet(theme_mode, self.current_accent)
         app = QApplication.instance()
         if app is not None:
             app.setStyleSheet(qss)
         apply_windows_titlebar_theme(self, theme_mode)
-        self.nav_rail.apply_theme(theme_mode)
-        self.header_bar.apply_theme(theme_mode, self.sound_enabled)
+        self.nav_rail.apply_theme(theme_mode, self.current_accent)
+        self.header_bar.apply_theme(theme_mode, self.sound_enabled, self.current_accent)
+        if hasattr(self, "toast_manager"):
+            self.toast_manager.set_theme(theme_mode, self.current_accent)
+        if hasattr(self, "sequence_delegate"):
+            self.sequence_delegate.apply_theme(theme_mode, self.current_accent)
+            self.table_view.viewport().update()
+        if hasattr(self, "perf_sparkline"):
+            self.perf_sparkline.apply_theme(theme_mode, self.current_accent)
         self._apply_button_icons(theme_mode)
 
+    def _set_accent(self, accent_key: str, persist: bool = True) -> None:
+        resolved = resolve_accent_key(accent_key)
+        self.current_accent = resolved
+        if persist:
+            self.db_manager.set_setting("accent_color", resolved)
+        self._sync_theme_controls(self.current_theme, resolved)
+        self._set_theme(self.current_theme, persist=False)
+
+    def _on_accent_changed(self, index: int) -> None:
+        acc_key = self.accent_combo.itemData(index) or DEFAULT_ACCENT
+        self._set_accent(acc_key, persist=True)
+
     def _apply_button_icons(self, theme_mode: str) -> None:
-        p = get_palette(theme_mode)
+        p = get_palette(theme_mode, self.current_accent)
         self.generate_btn.setIcon(render_svg_icon("spark", color="#FFFFFF", size=16))
         self.save_btn.setIcon(render_svg_icon("save", color="#FFFFFF", size=16))
         self.copy_btn.setIcon(render_svg_icon("copy", color=p["text_primary"], size=15))
+        if hasattr(self, "preview_copy_btn"):
+            self.preview_copy_btn.setIcon(render_svg_icon("copy", color=p["accent_primary"], size=13))
         self.export_txt_btn.setIcon(render_svg_icon("export", color=p["text_primary"], size=15))
         self.export_csv_btn.setIcon(render_svg_icon("export", color=p["text_primary"], size=15))
         self.export_jsonl_btn.setIcon(render_svg_icon("export", color=p["text_primary"], size=15))
         self.backup_btn.setIcon(render_svg_icon("save", color=p["text_primary"], size=15))
         self.import_btn.setIcon(render_svg_icon("upload", color=p["text_primary"], size=15))
+
+    def show_toast(
+        self,
+        title: str,
+        message: str = "",
+        level: str = "info",
+        action_label: str = "",
+        action_cb=None,
+        duration_ms: int = 3800,
+    ):
+        if hasattr(self, "toast_manager"):
+            return self.toast_manager.show_toast(
+                title=title,
+                message=message,
+                level=level,
+                action_label=action_label,
+                action_cb=action_cb,
+                duration_ms=duration_ms,
+            )
+        return None
+
+    def _copy_preview_formula(self) -> None:
+        preview_txt = self.preview_text.text().strip()
+        if not preview_txt:
+            return
+        QGuiApplication.clipboard().setText(preview_txt)
+        self.show_toast("Formula Copied", preview_txt, level="success", duration_ms=2600)
+
+    def open_command_palette(self) -> None:
+        commands = [
+            ("Generate Pattern Series", "Return", self.generate_series),
+            ("Save Generated Batch to Database", "DB", self.save_to_database),
+            ("Go to Workspace · Sequence Generator", "Nav", lambda: self.nav_rail.select_item("generator")),
+            ("Go to Workspace · Saved Database", "Nav", lambda: self.nav_rail.select_item("database")),
+            ("Go to Workspace · Workspace Notes", "Nav", lambda: self.nav_rail.select_item("notes")),
+            ("Go to Workspace · Compute & Threading", "Nav", lambda: self.nav_rail.select_item("performance")),
+            ("Go to Workspace · About & Documentation", "Nav", lambda: self.nav_rail.select_item("about")),
+            ("Toggle Dark / Light Theme", "Theme", self.toggle_dark_light_theme),
+            ("Accent Color: Azure Blue", "Accent", lambda: self._set_accent("azure")),
+            ("Accent Color: Emerald", "Accent", lambda: self._set_accent("emerald")),
+            ("Accent Color: Violet", "Accent", lambda: self._set_accent("violet")),
+            ("Accent Color: Amber", "Accent", lambda: self._set_accent("amber")),
+            ("Toggle Navigation Rail Collapse", "Ctrl+B", self.nav_rail.toggle_collapsed),
+            ("Toggle Auto Continuous Mode", "Auto", self.toggle_auto),
+            ("Copy Displayed Rows", "Ctrl+C", self.copy_rows),
+            ("Export Full TXT", "Export", self.export_txt),
+            ("Export Full CSV", "Export", self.export_csv),
+            ("Export Full JSONL", "Export", self.export_jsonl),
+            ("Open Cloud Backup & Sync", "Cloud", self.open_cloud_sync_dialog),
+            ("Minimize Window to System Tray", "Tray", self.minimize_to_tray),
+        ]
+        palette_dlg = CommandPaletteOverlay(commands, parent=self)
+        palette_dlg.exec()
 
     def _on_theme_changed(self, index: int):
         theme_mode = self.theme_combo.itemData(index) or "dark"
@@ -1013,7 +1144,7 @@ class MainWindow(QMainWindow):
         self.sound_enabled = not self.sound_enabled
         self.db_manager.set_setting("save_sound_enabled", "1" if self.sound_enabled else "0")
         self._update_sound_btn_text()
-        self.header_bar.apply_theme(self.current_theme, self.sound_enabled)
+        self.header_bar.apply_theme(self.current_theme, self.sound_enabled, self.current_accent)
         if self.sound_enabled:
             self.play_save_completion_sound(force=True)
 
@@ -1073,11 +1204,10 @@ class MainWindow(QMainWindow):
         text = self.mantra_input.text()
         self.db_manager.set_setting("mantra_text", text)
         self.mantra_status_lbl.setText("Persistently saved!")
-        QMessageBox.information(
-            self,
+        self.show_toast(
             "Mantra / Doc Text Saved",
-            f"Mantra or Doc Text has been persistently saved:\n\n\"{text}\"\n\n"
-            "This text will be remembered across sessions and associated with saved generation batches.",
+            f"Saved \"{text or '(empty)'}\" for future sessions and batches.",
+            level="success",
         )
 
     def _on_start_value_changed(self, text: str):
@@ -1223,6 +1353,8 @@ class MainWindow(QMainWindow):
         displayed_count = self.table_model.rowCount()
         rate = int(total_count / elapsed)
         self.perf_tile_throughput.set_value(f"{rate:,}/s")
+        if hasattr(self, "perf_sparkline"):
+            self.perf_sparkline.push_sample(float(rate))
 
         last_seq = self.table_model.get_last_sequence() or ""
         start_code = self.table_model.get_starting_code() or ""
@@ -1363,15 +1495,13 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(100, self._auto_loop_step)
             return
 
-        mantra_info = f"Mantra / Doc Text: {self.mantra_input.text().strip() or '(None)'}\n"
-        QMessageBox.information(
-            self,
-            "Saved Successfully",
-            f"Series successfully saved to permanent database!\n\n"
-            f"Batch ID: #{batch_id}\n"
-            f"{mantra_info}"
-            f"Total Saved Entries: {total_count:,}\n"
-            f"Database: {self.db_manager.db_path}",
+        mantra_txt = self.mantra_input.text().strip() or "(None)"
+        self.show_toast(
+            f"Saved Batch #{batch_id}",
+            f"{total_count:,} entries persisted · Mantra: {mantra_txt}",
+            level="success",
+            action_label="View DB",
+            action_cb=lambda: self.nav_rail.select_item("database"),
         )
 
     def _on_save_error(self, err_msg: str):
@@ -1520,13 +1650,79 @@ class MainWindow(QMainWindow):
 
         self.generate_series()
 
+    def _init_tray_icon(self) -> None:
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray_icon = None
+            return
+        icon = self.windowIcon()
+        if icon.isNull():
+            ico_path = resolve_asset_file("app_icon.ico")
+            png_path = resolve_asset_file("app_icon.png")
+            if ico_path:
+                icon = QIcon(ico_path)
+            elif png_path:
+                icon = QIcon(png_path)
+        tray = QSystemTrayIcon(icon, self)
+        tray.setToolTip(f"{APP_NAME} v{APP_VERSION}")
+        menu = QMenu(self)
+        show_act = QAction("Show Window", self)
+        show_act.triggered.connect(self.restore_from_tray)
+        menu.addAction(show_act)
+        stop_auto_act = QAction("Stop Auto Mode", self)
+        stop_auto_act.triggered.connect(self.stop_auto)
+        menu.addAction(stop_auto_act)
+        menu.addSeparator()
+        quit_act = QAction("Quit", self)
+        quit_act.triggered.connect(self.close)
+        menu.addAction(quit_act)
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._on_tray_activated)
+        self.tray_icon = tray
+
+    def _on_tray_activated(self, reason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self.restore_from_tray()
+
+    def minimize_to_tray(self) -> None:
+        if self.tray_icon is not None:
+            self.tray_icon.show()
+            self.hide()
+            self.tray_icon.showMessage(
+                APP_NAME,
+                "Running in the background. Double-click the tray icon to restore.",
+                QSystemTrayIcon.MessageIcon.Information,
+                2500,
+            )
+        else:
+            self.showMinimized()
+            self.show_toast("Minimized", "System tray unavailable in current display environment.", level="info")
+
+    def restore_from_tray(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        if self.tray_icon is not None:
+            self.tray_icon.hide()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "toast_manager"):
+            self.toast_manager.reposition()
+
     def showEvent(self, event):
         super().showEvent(event)
         apply_windows_titlebar_theme(self, self.current_theme)
+        if hasattr(self, "toast_manager"):
+            self.toast_manager.reposition()
 
     def closeEvent(self, event):
         if self.is_auto_running:
             self.stop_auto()
+        if self.hydration_worker and self.hydration_worker.isRunning():
+            self.hydration_worker.wait(1000)
         if self.generation_worker and self.generation_worker.isRunning():
             self.generation_worker.cancel()
             self.generation_worker.wait(1000)
@@ -1541,11 +1737,69 @@ class MainWindow(QMainWindow):
             self.release_worker.wait(1000)
         if self.cloud_backup_worker and self.cloud_backup_worker.isRunning():
             self.cloud_backup_worker.wait(2000)
+        if self.tray_icon is not None:
+            self.tray_icon.hide()
         super().closeEvent(event)
+
+    def _start_async_hydration(self) -> None:
+        self.header_bar.header_state_badge.setText("Loading DB...")
+        self.hydration_worker = StartupHydrationWorker(self.db_manager, parent=self)
+        self.hydration_worker.finished.connect(self._on_async_hydration_ready)
+        self.hydration_worker.start()
+
+    def _on_async_hydration_ready(self, payload: Dict[str, Any]) -> None:
+        try:
+            batch = payload.get("batch")
+            codes = payload.get("codes")
+            notes = payload.get("notes") or ""
+            if hasattr(self, "embedded_notes_editor") and not self.embedded_notes_editor.document().isModified():
+                self.embedded_notes_editor.blockSignals(True)
+                self.embedded_notes_editor.setPlainText(notes)
+                self.embedded_notes_editor.blockSignals(False)
+                self._update_embedded_notes_stats()
+                self.notes_page_badge.setText("Saved in DB")
+
+            if batch and codes:
+                self._apply_loaded_batch_to_ui(batch, codes)
+            else:
+                self.header_bar.header_state_badge.setText("Ready")
+        except Exception:
+            self.header_bar.header_state_badge.setText("Ready")
 
     # ------------------------------------------------------------------
     # Database Operations & Embedded DB/Notes Views
     # ------------------------------------------------------------------
+
+    def _apply_loaded_batch_to_ui(self, batch: Dict[str, Any], codes: List[str]) -> None:
+        batch_id = int(batch["id"])
+        self.table_model.set_codes(codes)
+
+        self.start_input.blockSignals(True)
+        self.start_input.setText(batch["starting_code"])
+        self.start_input.blockSignals(False)
+
+        self.count_input.blockSignals(True)
+        self.count_input.setValue(batch["requested_entries"])
+        self.count_input.blockSignals(False)
+
+        if batch.get("mantra_text"):
+            self.mantra_input.blockSignals(True)
+            self.mantra_input.setText(batch["mantra_text"])
+            self.mantra_input.blockSignals(False)
+
+        self.current_batch_saved_id = batch_id
+        total_entries = batch["requested_entries"]
+
+        self.tile_entries.set_value(f"{total_entries:,}")
+        self.tile_latest.set_value(batch["last_sequence"])
+        self.status_count.setText(f"Entries: {total_entries:,}")
+        self.status_start.setText(f"Start: {batch['starting_code']}")
+        self.status_last.setText(f"Last: {batch['last_sequence']}")
+        self.status_saved.setText(f"Save Status: Saved (Batch #{batch_id})")
+        self.results_badge.setText(f"Loaded Batch #{batch_id}")
+        self.header_bar.header_state_badge.setText(f"Loaded #{batch_id}")
+
+        self._update_preview()
 
     def load_batch_by_id(self, batch_id: int) -> bool:
         try:
@@ -1562,34 +1816,7 @@ class MainWindow(QMainWindow):
             if not codes:
                 return False
 
-            self.table_model.set_codes(codes)
-
-            self.start_input.blockSignals(True)
-            self.start_input.setText(batch["starting_code"])
-            self.start_input.blockSignals(False)
-
-            self.count_input.blockSignals(True)
-            self.count_input.setValue(batch["requested_entries"])
-            self.count_input.blockSignals(False)
-
-            if batch.get("mantra_text"):
-                self.mantra_input.blockSignals(True)
-                self.mantra_input.setText(batch["mantra_text"])
-                self.mantra_input.blockSignals(False)
-
-            self.current_batch_saved_id = batch_id
-            total_entries = batch["requested_entries"]
-
-            self.tile_entries.set_value(f"{total_entries:,}")
-            self.tile_latest.set_value(batch["last_sequence"])
-            self.status_count.setText(f"Entries: {total_entries:,}")
-            self.status_start.setText(f"Start: {batch['starting_code']}")
-            self.status_last.setText(f"Last: {batch['last_sequence']}")
-            self.status_saved.setText(f"Save Status: Saved (Batch #{batch_id})")
-            self.results_badge.setText(f"Loaded Batch #{batch_id}")
-            self.header_bar.header_state_badge.setText(f"Loaded #{batch_id}")
-
-            self._update_preview()
+            self._apply_loaded_batch_to_ui(batch, codes)
             return True
         except Exception as exc:
             QMessageBox.critical(
@@ -1781,7 +2008,13 @@ class MainWindow(QMainWindow):
         try:
             with open(file_path, "w", encoding="utf-8") as f:
                 f.write(self.embedded_notes_editor.toPlainText())
-            QMessageBox.information(self, "Notes Exported", f"Notes saved to:\n{file_path}")
+            self.show_toast(
+                "Notes Exported",
+                f"Saved to {os.path.basename(file_path)}",
+                level="success",
+                action_label="Open Folder",
+                action_cb=lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(file_path))),
+            )
         except Exception as exc:
             QMessageBox.critical(self, "Export Failed", f"Could not write notes file:\n{exc}")
 
@@ -1878,10 +2111,12 @@ class MainWindow(QMainWindow):
             size_kb = size_bytes / 1024
             size_str = f"{size_kb / 1024:.2f} MB" if size_kb >= 1024 else f"{size_kb:.1f} KB"
             self.status_db_path.setText(f"DB: Backed up to {os.path.basename(file_path)}")
-            QMessageBox.information(
-                self,
+            self.show_toast(
                 "Database Backup Successful",
-                f"Full database backup successfully saved to:\n\n{file_path}\n\nFile Size: {size_str}",
+                f"{os.path.basename(file_path)} ({size_str})",
+                level="success",
+                action_label="Open Folder",
+                action_cb=lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(file_path))),
             )
         except Exception as exc:
             QMessageBox.critical(
@@ -1964,20 +2199,23 @@ class MainWindow(QMainWindow):
     def copy_rows(self):
         total = self.table_model.totalRowCount()
         if total == 0:
-            QMessageBox.information(self, "Nothing to Copy", "Generate a series first.")
+            self.show_toast("Nothing to Copy", "Generate a series first.", level="warning")
             return
 
         selected = self.table_view.selectionModel().selectedIndexes()
         text = self.table_model.get_tsv_for_selection(selected)
         if not text:
-            QMessageBox.information(self, "Nothing to Copy", "No rows available to copy.")
+            self.show_toast("Nothing to Copy", "No rows available to copy.", level="warning")
             return
 
         QGuiApplication.clipboard().setText(text)
         copied_rows = len(text.splitlines())
         self.results_badge.setText(f"Copied {copied_rows:,} rows")
-        QMessageBox.information(
-            self, "Copied to Clipboard", f"Successfully copied {copied_rows:,} row(s) (tab-separated)."
+        self.show_toast(
+            "Copied to Clipboard",
+            f"Copied {copied_rows:,} row(s) as tab-separated values.",
+            level="success",
+            duration_ms=2800,
         )
 
     def _start_background_export(self, file_path: str, fmt: str) -> None:
@@ -2017,10 +2255,12 @@ class MainWindow(QMainWindow):
         self.progress_bar.setVisible(False)
         self.cancel_worker_btn.setVisible(False)
         self.results_badge.setText(f"Exported {written:,} rows")
-        QMessageBox.information(
-            self,
-            "Export Succeeded",
-            f"{fmt.upper()} file successfully saved ({written:,} entries):\n{file_path}",
+        self.show_toast(
+            f"{fmt.upper()} Export Succeeded",
+            f"Saved {written:,} entries to {os.path.basename(file_path)}",
+            level="success",
+            action_label="Open Folder",
+            action_cb=lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(file_path))),
         )
 
     def _on_export_error(self, err_msg: str) -> None:
@@ -2035,7 +2275,7 @@ class MainWindow(QMainWindow):
     def export_txt(self):
         total = self.table_model.totalRowCount()
         if total == 0:
-            QMessageBox.information(self, "Nothing to Export", "Generate a series first.")
+            self.show_toast("Nothing to Export", "Generate a series first.", level="warning")
             return
 
         start_val = self.table_model.get_starting_code() or "series"
@@ -2050,7 +2290,7 @@ class MainWindow(QMainWindow):
     def export_csv(self):
         total = self.table_model.totalRowCount()
         if total == 0:
-            QMessageBox.information(self, "Nothing to Export", "Generate a series first.")
+            self.show_toast("Nothing to Export", "Generate a series first.", level="warning")
             return
 
         start_val = self.table_model.get_starting_code() or "series"
@@ -2065,7 +2305,7 @@ class MainWindow(QMainWindow):
     def export_jsonl(self):
         total = self.table_model.totalRowCount()
         if total == 0:
-            QMessageBox.information(self, "Nothing to Export", "Generate a series first.")
+            self.show_toast("Nothing to Export", "Generate a series first.", level="warning")
             return
 
         start_val = self.table_model.get_starting_code() or "series"

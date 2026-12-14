@@ -127,6 +127,18 @@ def number_to_letters(number: int) -> str:
     return "".join(reversed(result))
 
 
+def _odometer_next(buf: bytearray) -> None:
+    """Increment an uppercase ASCII A..Z bijective base-26 buffer in-place."""
+    idx = len(buf) - 1
+    while idx >= 0:
+        if buf[idx] < 90:  # 'Z'
+            buf[idx] += 1
+            return
+        buf[idx] = 65  # 'A'
+        idx -= 1
+    buf.insert(0, 65)
+
+
 def generate_sequence_codes(start_value: str, count: int):
     """
     Generate the starting code and the next `count` sequence codes.
@@ -144,12 +156,13 @@ def generate_sequence_codes(start_value: str, count: int):
         return VirtualCodesSequence(start_value, count)
 
     prefix, suffix = split_start_code(start_value)
-    start_num = letters_to_number(suffix)
+    buf = bytearray(suffix, "ascii")
 
     codes = [f"{prefix}{suffix}"]
-    for i in range(1, count + 1):
-        next_letters = number_to_letters(start_num + i)
-        codes.append(f"{prefix}{next_letters}")
+    append = codes.append
+    for _ in range(count):
+        _odometer_next(buf)
+        append(f"{prefix}{buf.decode('ascii')}")
 
     return codes
 
@@ -174,11 +187,12 @@ def iter_table_entries(start_value: str, count: int) -> Generator[Tuple[int, str
         )
 
     prefix, suffix = split_start_code(start_value)
-    start_num = letters_to_number(suffix)
+    buf = bytearray(suffix, "ascii")
 
     prev_code = f"{prefix}{suffix}"
     for i in range(1, count + 1):
-        curr_code = f"{prefix}{number_to_letters(start_num + i)}"
+        _odometer_next(buf)
+        curr_code = f"{prefix}{buf.decode('ascii')}"
         expr = format_expression(prev_code)
         yield i, curr_code, prev_code, expr
         prev_code = curr_code
@@ -191,14 +205,14 @@ def generate_chunk_worker(args: Tuple[str, int, int, int]) -> List[str]:
     Generates [prefix + number_to_letters(start_num + k) for k in range(start_k, end_k + 1)].
     """
     prefix, start_num, start_k, end_k = args
-    chunk = []
-    for k in range(start_k, end_k + 1):
-        current = start_num + k
-        chars = []
-        while current > 0:
-            current, remainder = divmod(current - 1, 26)
-            chars.append(chr(65 + remainder))
-        chars.reverse()
-        chunk.append(f"{prefix}{''.join(chars)}")
+    if start_k > end_k:
+        return []
+    first_letters = number_to_letters(start_num + start_k)
+    buf = bytearray(first_letters, "ascii")
+    chunk = [f"{prefix}{first_letters}"]
+    append = chunk.append
+    for _ in range(end_k - start_k):
+        _odometer_next(buf)
+        append(f"{prefix}{buf.decode('ascii')}")
     return chunk
 

@@ -49,6 +49,7 @@ class DatabaseManager:
     DEFAULT_AUTO_SPLIT_ENABLED = True
     DEFAULT_CHUNK_MAX_BATCHES = 25_000
     DEFAULT_CHUNK_MAX_MB = 10
+    _wal_initialized_paths = set()
 
     def __init__(self, db_path: Optional[str] = None, is_shard: bool = False):
         self.db_path = db_path if db_path else get_default_db_path()
@@ -64,7 +65,10 @@ class DatabaseManager:
         conn = sqlite3.connect(self.db_path, timeout=60.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
-        conn.execute("PRAGMA journal_mode = WAL;")
+        abs_path = os.path.abspath(self.db_path)
+        if abs_path not in DatabaseManager._wal_initialized_paths:
+            conn.execute("PRAGMA journal_mode = WAL;")
+            DatabaseManager._wal_initialized_paths.add(abs_path)
         conn.execute("PRAGMA synchronous = NORMAL;")
         conn.execute("PRAGMA busy_timeout = 60000;")
         try:

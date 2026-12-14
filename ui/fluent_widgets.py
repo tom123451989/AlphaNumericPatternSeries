@@ -10,14 +10,19 @@ Provides:
   Theme selector, Sound toggle, and About trigger
 """
 
-from typing import Dict, List, Optional
-from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QPainter
+from typing import Callable, Dict, List, Optional, Tuple
+from PySide6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QComboBox,
+    QDialog,
     QFrame,
+    QGraphicsOpacityEffect,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QPushButton,
     QSizePolicy,
     QVBoxLayout,
@@ -25,7 +30,7 @@ from PySide6.QtWidgets import (
 )
 
 from ui.icons import render_svg_icon
-from ui.styles import get_palette
+from ui.styles import ACCENT_PRESETS, DEFAULT_ACCENT, get_palette, resolve_accent_key
 
 
 class StatusBadge(QLabel):
@@ -274,8 +279,8 @@ class NavigationRail(QFrame):
     def toggle_collapsed(self) -> None:
         self.set_collapsed(not self.is_collapsed, animate=True)
 
-    def apply_theme(self, theme_mode: str) -> None:
-        self._palette = get_palette(theme_mode)
+    def apply_theme(self, theme_mode: str, accent_key: str = DEFAULT_ACCENT) -> None:
+        self._palette = get_palette(theme_mode, accent_key)
         self.collapse_btn.setIcon(
             render_svg_icon("menu", color=self._palette["text_primary"], size=18)
         )
@@ -286,8 +291,8 @@ class NavigationRail(QFrame):
 class TopHeaderBar(QFrame):
     """
     Fixed 56px Windows 11 Top Header Bar with app identity badge,
-    active workspace breadcrumb, theme quick toggle + combo selector,
-    sound completion toggle, and About/Documentation shortcut.
+    active workspace breadcrumb, Command Palette shortcut, Accent selector,
+    Dark/Light toggle + combo selector, Sound toggle, Tray button, and About trigger.
     """
 
     def __init__(self, parent: Optional[QWidget] = None):
@@ -297,7 +302,7 @@ class TopHeaderBar(QFrame):
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(16, 8, 16, 8)
-        layout.setSpacing(12)
+        layout.setSpacing(10)
 
         # App Mark Pill
         self.logo_badge = QLabel("A1")
@@ -326,6 +331,21 @@ class TopHeaderBar(QFrame):
         self.header_state_badge = StatusBadge("Ready")
         layout.addWidget(self.header_state_badge)
 
+        # Command Palette Button (Ctrl+K)
+        self.cmd_palette_btn = QPushButton("Ctrl+K")
+        self.cmd_palette_btn.setObjectName("HeaderChipBtn")
+        self.cmd_palette_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.cmd_palette_btn.setToolTip("Open Command Palette (Ctrl+K)")
+        layout.addWidget(self.cmd_palette_btn)
+
+        # Accent Selector Combo
+        self.accent_combo = QComboBox()
+        for key, meta in ACCENT_PRESETS.items():
+            self.accent_combo.addItem(str(meta["label"]), key)
+        self.accent_combo.setMinimumWidth(112)
+        self.accent_combo.setToolTip("Select Accent Color (Azure Blue, Emerald, Violet, Amber)")
+        layout.addWidget(self.accent_combo)
+
         # Quick Dark/Light Toggle Pill
         self.theme_toggle_btn = QPushButton("Dark Mode")
         self.theme_toggle_btn.setObjectName("HeaderChipBtn")
@@ -338,7 +358,7 @@ class TopHeaderBar(QFrame):
         self.theme_combo.addItem("Light", "light")
         self.theme_combo.addItem("Dark", "dark")
         self.theme_combo.addItem("Windows System", "system")
-        self.theme_combo.setMinimumWidth(132)
+        self.theme_combo.setMinimumWidth(124)
         self.theme_combo.setToolTip("Select theme: Dark (Primary), Light, or match Windows System")
         layout.addWidget(self.theme_combo)
 
@@ -348,6 +368,13 @@ class TopHeaderBar(QFrame):
         self.sound_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.sound_btn.setToolTip("Toggle completion sound when saving generated series to the database")
         layout.addWidget(self.sound_btn)
+
+        # Dedicated Minimize to Tray Button
+        self.tray_btn = QPushButton("Tray")
+        self.tray_btn.setObjectName("HeaderChipBtn")
+        self.tray_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.tray_btn.setToolTip("Minimize window to the Windows System Tray")
+        layout.addWidget(self.tray_btn)
 
         # About & Docs Trigger
         self.about_btn = QPushButton("ℹ About")
@@ -359,9 +386,20 @@ class TopHeaderBar(QFrame):
     def set_view_title(self, view_name: str) -> None:
         self.breadcrumb_label.setText(f"Workspace · {view_name}")
 
-    def apply_theme(self, theme_mode: str, sound_enabled: bool) -> None:
-        palette = get_palette(theme_mode)
+    def apply_theme(self, theme_mode: str, sound_enabled: bool, accent_key: str = DEFAULT_ACCENT) -> None:
+        palette = get_palette(theme_mode, accent_key)
         is_dark = palette["mode"] == "dark"
+        self.logo_badge.setStyleSheet(
+            f"background-color: {palette['accent_solid']}; color: #FFFFFF; "
+            "font-family: 'Cascadia Mono', monospace; font-weight: 700; "
+            "font-size: 13px; border-radius: 8px;"
+        )
+        self.cmd_palette_btn.setIcon(
+            render_svg_icon("command", color=palette["accent_primary"], size=14)
+        )
+        self.tray_btn.setIcon(
+            render_svg_icon("tray", color=palette["text_secondary"], size=14)
+        )
         self.theme_toggle_btn.setIcon(
             render_svg_icon("sun" if is_dark else "moon", color=palette["accent_primary"], size=15)
         )
@@ -373,3 +411,371 @@ class TopHeaderBar(QFrame):
                 size=15,
             )
         )
+
+
+class ThroughputSparkline(QFrame):
+    """
+    Lightweight custom-painted sparkline chart displaying live worker throughput
+    (entries/sec) over recent runs on the System & Compute view.
+    """
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setObjectName("SparklineCard")
+        self.setMinimumHeight(110)
+        self._samples: List[float] = []
+        self._palette = get_palette("dark", DEFAULT_ACCENT)
+
+    def push_sample(self, entries_per_sec: float) -> None:
+        if entries_per_sec <= 0:
+            return
+        self._samples.append(float(entries_per_sec))
+        if len(self._samples) > 36:
+            self._samples = self._samples[-36:]
+        self.update()
+
+    def clear_samples(self) -> None:
+        self._samples.clear()
+        self.update()
+
+    def samples(self) -> List[float]:
+        return list(self._samples)
+
+    def apply_theme(self, theme_mode: str, accent_key: str = DEFAULT_ACCENT) -> None:
+        self._palette = get_palette(theme_mode, accent_key)
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w = self.width()
+        h = self.height()
+        pad_x, pad_top, pad_bottom = 14, 24, 16
+        plot_w = max(10, w - 2 * pad_x)
+        plot_h = max(10, h - pad_top - pad_bottom)
+
+        # Baseline grid
+        painter.setPen(QPen(QColor(self._palette["border_subtle"]), 1, Qt.PenStyle.DashLine))
+        for ratio in (0.25, 0.5, 0.75, 1.0):
+            y = int(pad_top + plot_h * ratio)
+            painter.drawLine(pad_x, y, w - pad_x, y)
+
+        if not self._samples:
+            painter.setPen(QColor(self._palette["text_muted"]))
+            painter.drawText(
+                self.rect(),
+                Qt.AlignmentFlag.AlignCenter,
+                "Run a batch to record live throughput samples (entries/sec)",
+            )
+            painter.end()
+            return
+
+        max_val = max(self._samples)
+        min_val = min(self._samples)
+        span = max(1.0, max_val - min_val) if len(self._samples) > 1 else max(1.0, max_val)
+
+        pts: List[QPoint] = []
+        count = len(self._samples)
+        for i, val in enumerate(self._samples):
+            x = pad_x + (plot_w // 2 if count == 1 else int((i / (count - 1)) * plot_w))
+            norm = 0.5 if (count == 1 or max_val == min_val) else (val - min_val) / span
+            y = int(pad_top + plot_h - norm * (plot_h - 6) - 3)
+            pts.append(QPoint(x, y))
+
+        line_path = QPainterPath()
+        line_path.moveTo(pts[0])
+        for pt in pts[1:]:
+            line_path.lineTo(pt)
+
+        # Area fill under curve
+        if len(pts) > 1:
+            area_path = QPainterPath(line_path)
+            area_path.lineTo(pts[-1].x(), pad_top + plot_h)
+            area_path.lineTo(pts[0].x(), pad_top + plot_h)
+            area_path.closeSubpath()
+
+            accent_c = QColor(self._palette["accent_primary"])
+            grad = QLinearGradient(0, pad_top, 0, pad_top + plot_h)
+            c_top = QColor(accent_c)
+            c_top.setAlpha(72)
+            c_bot = QColor(accent_c)
+            c_bot.setAlpha(5)
+            grad.setColorAt(0.0, c_top)
+            grad.setColorAt(1.0, c_bot)
+            painter.fillPath(area_path, grad)
+
+        painter.setPen(QPen(QColor(self._palette["accent_primary"]), 2.2))
+        if len(pts) > 1:
+            painter.drawPath(line_path)
+
+        painter.setBrush(QColor(self._palette["accent_primary"]))
+        painter.setPen(QPen(QColor(self._palette["bg_surface"]), 1.5))
+        for pt in pts:
+            painter.drawEllipse(pt, 3, 3)
+
+        latest = self._samples[-1]
+        painter.setPen(QColor(self._palette["text_secondary"]))
+        painter.drawText(
+            pad_x,
+            4,
+            plot_w,
+            18,
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            f"Latest: {latest:,.0f} /sec   |   Peak: {max_val:,.0f} /sec   ({count} samples)",
+        )
+        painter.end()
+
+
+class ToastNotification(QFrame):
+    """Non-blocking Windows 11 Fluent Toast banner shown bottom-right inside MainWindow."""
+
+    closed = Signal(object)
+
+    def __init__(
+        self,
+        title: str,
+        message: str = "",
+        level: str = "info",
+        action_label: str = "",
+        action_cb: Optional[Callable[[], None]] = None,
+        duration_ms: int = 3800,
+        theme_mode: str = "dark",
+        accent_key: str = DEFAULT_ACCENT,
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self.setObjectName("ToastCard")
+        self.setFixedWidth(340)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+
+        palette = get_palette(theme_mode, accent_key)
+        level_colors = {
+            "success": palette["status_success"],
+            "warning": palette["status_warning"],
+            "error": palette["status_danger"],
+            "info": palette["accent_primary"],
+        }
+        badge_color = level_colors.get(level, palette["accent_primary"])
+        icon_name = "check" if level == "success" else ("spark" if level == "info" else "info")
+
+        root = QHBoxLayout(self)
+        root.setContentsMargins(12, 10, 10, 10)
+        root.setSpacing(10)
+
+        icon_lbl = QLabel()
+        icon_lbl.setFixedSize(22, 22)
+        icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon_lbl.setPixmap(render_svg_icon(icon_name, color=badge_color, size=18).pixmap(18, 18))
+        root.addWidget(icon_lbl, 0, Qt.AlignmentFlag.AlignTop)
+
+        text_col = QVBoxLayout()
+        text_col.setSpacing(2)
+        title_lbl = QLabel(title)
+        title_lbl.setStyleSheet(f"font-weight: 700; font-size: 13px; color: {palette['text_primary']};")
+        title_lbl.setWordWrap(True)
+        text_col.addWidget(title_lbl)
+
+        if message:
+            msg_lbl = QLabel(message)
+            msg_lbl.setStyleSheet(f"font-size: 12px; color: {palette['text_secondary']};")
+            msg_lbl.setWordWrap(True)
+            text_col.addWidget(msg_lbl)
+        root.addLayout(text_col, 1)
+
+        if action_label and action_cb is not None:
+            action_btn = QPushButton(action_label)
+            action_btn.setObjectName("ToastActionBtn")
+            action_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+
+            def _on_action():
+                try:
+                    action_cb()
+                finally:
+                    self.dismiss()
+
+            action_btn.clicked.connect(_on_action)
+            root.addWidget(action_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        close_btn = QPushButton("×")
+        close_btn.setObjectName("ToastCloseBtn")
+        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        close_btn.clicked.connect(self.dismiss)
+        root.addWidget(close_btn, 0, Qt.AlignmentFlag.AlignTop)
+
+        self.adjustSize()
+
+        self._opacity = QGraphicsOpacityEffect(self)
+        self._opacity.setOpacity(1.0)
+        self.setGraphicsEffect(self._opacity)
+
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self.dismiss)
+        if duration_ms > 0:
+            self._timer.start(duration_ms)
+
+        self._dismissed = False
+
+    def dismiss(self) -> None:
+        if self._dismissed:
+            return
+        self._dismissed = True
+        self._timer.stop()
+        self.closed.emit(self)
+        self.hide()
+        self.deleteLater()
+
+
+class ToastManager:
+    """Manages stacked Fluent Toast notifications anchored bottom-right inside a parent widget."""
+
+    def __init__(self, host_widget: QWidget):
+        self.host = host_widget
+        self.toasts: List[ToastNotification] = []
+        self.theme_mode = "dark"
+        self.accent_key = DEFAULT_ACCENT
+
+    def set_theme(self, theme_mode: str, accent_key: str = DEFAULT_ACCENT) -> None:
+        self.theme_mode = theme_mode
+        self.accent_key = accent_key
+
+    def show_toast(
+        self,
+        title: str,
+        message: str = "",
+        level: str = "info",
+        action_label: str = "",
+        action_cb: Optional[Callable[[], None]] = None,
+        duration_ms: int = 3800,
+    ) -> ToastNotification:
+        while len(self.toasts) >= 3:
+            oldest = self.toasts.pop(0)
+            oldest.dismiss()
+
+        toast = ToastNotification(
+            title=title,
+            message=message,
+            level=level,
+            action_label=action_label,
+            action_cb=action_cb,
+            duration_ms=duration_ms,
+            theme_mode=self.theme_mode,
+            accent_key=self.accent_key,
+            parent=self.host,
+        )
+        toast.closed.connect(self._on_toast_closed)
+        self.toasts.append(toast)
+        toast.show()
+        toast.raise_()
+        self.reposition()
+        return toast
+
+    def _on_toast_closed(self, toast: ToastNotification) -> None:
+        if toast in self.toasts:
+            self.toasts.remove(toast)
+        self.reposition()
+
+    def reposition(self) -> None:
+        if not self.host:
+            return
+        margin_right = 20
+        margin_bottom = 38
+        gap = 8
+        host_w = self.host.width()
+        host_h = self.host.height()
+        y_cursor = host_h - margin_bottom
+        for toast in reversed(self.toasts):
+            toast.adjustSize()
+            th = toast.height()
+            tw = toast.width()
+            x = max(12, host_w - tw - margin_right)
+            y = max(60, y_cursor - th)
+            toast.move(x, y)
+            y_cursor = y - gap
+
+
+class CommandPaletteOverlay(QDialog):
+    """
+    Windows 11 style Ctrl+K quick Command Palette overlay for instant navigation
+    and workflow actions.
+    """
+
+    def __init__(
+        self,
+        commands: List[Tuple[str, str, Callable[[], None]]],
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self.setWindowTitle("Command Palette")
+        self.setModal(True)
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog)
+        self.setMinimumWidth(500)
+        self.setMaximumHeight(420)
+        self._commands = commands
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+
+        card = QFrame()
+        card.setObjectName("CommandPalette")
+        outer.addWidget(card)
+
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(10)
+
+        header = QLabel("Command Palette  (Enter to run · Esc to close)")
+        header.setObjectName("HeaderSubtitle")
+        layout.addWidget(header)
+
+        self.search_input = QLineEdit()
+        self.search_input.setObjectName("CommandSearchInput")
+        self.search_input.setPlaceholderText("Type a command or workspace (e.g. Generate, Database, Export, Accent)...")
+        self.search_input.textChanged.connect(self._filter_commands)
+        self.search_input.returnPressed.connect(self._execute_selected)
+        layout.addWidget(self.search_input)
+
+        self.list_widget = QListWidget()
+        self.list_widget.setObjectName("CommandList")
+        self.list_widget.setMinimumHeight(240)
+        self.list_widget.itemActivated.connect(lambda _: self._execute_selected())
+        layout.addWidget(self.list_widget)
+
+        self._filter_commands("")
+        self.search_input.setFocus()
+
+    def _filter_commands(self, text: str) -> None:
+        query = (text or "").strip().lower()
+        self.list_widget.clear()
+        for label, shortcut, cb in self._commands:
+            if not query or query in label.lower() or query in shortcut.lower():
+                display = f"{label}    [{shortcut}]" if shortcut else label
+                item = QListWidgetItem(display)
+                item.setData(Qt.ItemDataRole.UserRole, cb)
+                self.list_widget.addItem(item)
+        if self.list_widget.count() > 0:
+            self.list_widget.setCurrentRow(0)
+
+    def _execute_selected(self) -> None:
+        item = self.list_widget.currentItem()
+        if item is None:
+            self.reject()
+            return
+        cb = item.data(Qt.ItemDataRole.UserRole)
+        self.accept()
+        if callable(cb):
+            cb()
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Down:
+            cur = self.list_widget.currentRow()
+            if cur + 1 < self.list_widget.count():
+                self.list_widget.setCurrentRow(cur + 1)
+            return
+        if event.key() == Qt.Key.Key_Up:
+            cur = self.list_widget.currentRow()
+            if cur > 0:
+                self.list_widget.setCurrentRow(cur - 1)
+            return
+        super().keyPressEvent(event)
