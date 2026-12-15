@@ -912,6 +912,33 @@ class BigIntSpinBox(QWidget):
         if changed:
             self.valueChanged.emit(new_val)
 
+    def setDisplayText(self, val: int, display_text: Optional[str] = None) -> None:
+        """Set exact integer value while optionally preserving clean user notation (e.g. '1.0e+121', '1T')."""
+        from core.sequence_generator import format_exact_scientific, parse_large_count
+
+        new_val = self._clamp(int(val))
+        changed = new_val != self._value
+        self._value = new_val
+
+        chosen = (display_text or "").strip()
+        keep_raw = False
+        if chosen:
+            try:
+                if self._clamp(parse_large_count(chosen)) == new_val:
+                    keep_raw = True
+            except Exception:
+                keep_raw = False
+
+        formatted = chosen if keep_raw else (
+            format_exact_scientific(new_val) if new_val >= 10**18 else str(new_val)
+        )
+        if self.line_edit.text() != formatted:
+            self.line_edit.blockSignals(True)
+            self.line_edit.setText(formatted)
+            self.line_edit.blockSignals(False)
+        if changed:
+            self.valueChanged.emit(new_val)
+
     def text(self) -> str:
         return self.line_edit.text()
 

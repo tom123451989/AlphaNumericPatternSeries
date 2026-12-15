@@ -51,7 +51,7 @@ from core.expression_formatter import (
     format_expression,
     validate_expression_template,
 )
-from core.sequence_generator import MAX_ENTRIES_LIMIT, format_scale_label, split_start_code
+from core.sequence_generator import MAX_ENTRIES_LIMIT, format_scale_label, parse_large_count, split_start_code
 from core.version import APP_DEVELOPER, APP_NAME, APP_VERSION, RELEASES_API_URL
 from database.database_manager import DatabaseManager
 from ui.about_dialog import AboutDialog, DocumentationDialog, resolve_asset_file
@@ -365,11 +365,21 @@ class MainWindow(QMainWindow):
 
         self.count_input = BigIntSpinBox()
         self.count_input.setRange(1, None)
-        self.count_input.setValue(1000)
+        initial_count = 1000
+        saved_count_raw = self.db_manager.get_setting("last_entries_count", default="")
+        saved_count_disp = self.db_manager.get_setting("last_entries_display", default="")
+        if saved_count_raw:
+            try:
+                parsed_saved = parse_large_count(saved_count_raw)
+                if parsed_saved >= 1:
+                    initial_count = parsed_saved
+            except Exception:
+                pass
+        self.count_input.setDisplayText(initial_count, saved_count_disp)
+        self.count_scale_lbl.setText(format_scale_label(initial_count))
         self.count_input.setSingleStep(100)
-        self.count_input.valueChanged.connect(
-            lambda v: self.count_scale_lbl.setText(format_scale_label(int(v)))
-        )
+        self.count_input.valueChanged.connect(self._on_count_input_changed)
+        self.count_input.line_edit.editingFinished.connect(self._persist_count_input)
 
         count_bottom = QHBoxLayout()
         count_bottom.setSpacing(4)
@@ -1228,6 +1238,20 @@ class MainWindow(QMainWindow):
             level="success",
         )
 
+    def _on_count_input_changed(self, value: int) -> None:
+        val = max(1, int(value))
+        self.count_scale_lbl.setText(format_scale_label(val))
+        self._persist_count_input(val)
+
+    def _persist_count_input(self, value: Optional[int] = None) -> None:
+        try:
+            val = max(1, int(self.count_input.value() if value is None else value))
+            disp = self.count_input.text().strip() or str(val)
+            self.db_manager.set_setting("last_entries_count", str(val))
+            self.db_manager.set_setting("last_entries_display", disp)
+        except Exception:
+            pass
+
     def _on_start_value_changed(self, text: str):
         self._update_preview()
 
@@ -1313,6 +1337,8 @@ class MainWindow(QMainWindow):
             )
             self.count_input.setFocus()
             return
+
+        self._persist_count_input(count)
 
         self.generate_btn.setEnabled(False)
         self.save_btn.setEnabled(False)
@@ -1749,6 +1775,7 @@ class MainWindow(QMainWindow):
             self.toast_manager.reposition()
 
     def closeEvent(self, event):
+        self._persist_count_input()
         if self.is_auto_running:
             self.stop_auto()
         if self.hydration_worker and self.hydration_worker.isRunning():
@@ -1790,7 +1817,7 @@ class MainWindow(QMainWindow):
                 self.notes_page_badge.setText("Saved in DB")
 
             if batch and codes:
-                self._apply_loaded_batch_to_ui(batch, codes)
+                self._apply_loaded_batch_to_ui(batch, codes, preserve_user_count=True)
             else:
                 self.header_bar.header_state_badge.setText("Ready")
         except Exception:
@@ -1800,7 +1827,12 @@ class MainWindow(QMainWindow):
     # Database Operations & Embedded DB/Notes Views
     # ------------------------------------------------------------------
 
-    def _apply_loaded_batch_to_ui(self, batch: Dict[str, Any], codes: List[str]) -> None:
+    def _apply_loaded_batch_to_ui(
+        self,
+        batch: Dict[str, Any],
+        codes: List[str],
+        preserve_user_count: bool = False,
+    ) -> None:
         batch_id = int(batch["id"])
         self.table_model.set_codes(codes)
 
@@ -1808,9 +1840,13 @@ class MainWindow(QMainWindow):
         self.start_input.setText(batch["starting_code"])
         self.start_input.blockSignals(False)
 
-        self.count_input.blockSignals(True)
-        self.count_input.setValue(batch["requested_entries"])
-        self.count_input.blockSignals(False)
+        total_entries = max(1, int(batch["requested_entries"]))
+        has_saved_pref = bool(self.db_manager.get_setting("last_entries_count", default="").strip())
+        if not (preserve_user_count and has_saved_pref):
+            self.count_input.blockSignals(True)
+            self.count_input.setValue(total_entries)
+            self.count_input.blockSignals(False)
+            self.count_scale_lbl.setText(format_scale_label(total_entries))
 
         if batch.get("mantra_text"):
             self.mantra_input.blockSignals(True)
@@ -1818,7 +1854,6 @@ class MainWindow(QMainWindow):
             self.mantra_input.blockSignals(False)
 
         self.current_batch_saved_id = batch_id
-        total_entries = batch["requested_entries"]
         scale_disp = format_scale_label(total_entries)
         last_seq = batch["last_sequence"]
 
@@ -1866,7 +1901,11 @@ class MainWindow(QMainWindow):
             latest_batch = self.db_manager.get_latest_batch()
             if not latest_batch:
                 return False
-            return self.load_batch_by_id(latest_batch["id"])
+            codes = self.db_manager.load_batch_codes(latest_batch["id"])
+            if not codes:
+                return False
+            self._apply_loaded_batch_to_ui(latest_batch, codes, preserve_user_count=True)
+            return True
         except Exception:
             return False
 

@@ -832,7 +832,7 @@ def test_v2_version_dark_docs_templates_jsonl_and_bounded_auto(qapp, tmp_path, m
     from core.version import APP_VERSION
     from ui.about_dialog import AboutDialog, DocumentationDialog
 
-    assert APP_VERSION == "3.0.2"
+    assert APP_VERSION == "3.0.3"
 
     db_path = str(tmp_path / "v2_features_test.sqlite3")
     db_mgr = DatabaseManager(db_path=db_path)
@@ -841,7 +841,7 @@ def test_v2_version_dark_docs_templates_jsonl_and_bounded_auto(qapp, tmp_path, m
     # Dark documentation dialog styling
     about = AboutDialog(parent=window)
     doc = DocumentationDialog(parent=about)
-    assert "v3.0.2" in doc.browser.toPlainText()
+    assert "v3.0.3" in doc.browser.toPlainText()
     assert "#1E222B" in doc.browser.styleSheet() or "#1e222b" in doc.browser.styleSheet().lower()
     doc.close()
     about.close()
@@ -1148,3 +1148,24 @@ def test_scientific_notation_e121_end_to_end(qapp, tmp_path):
     assert "1.00e+121" in detail.count_badge.text()
     detail.close()
     window.close()
+
+    # Restart with async_hydration=True (matches main.py): must preserve 1.0e+121 cleanly without int64 overflow
+    reopened = MainWindow(db_manager=db_mgr, async_hydration=True)
+    if reopened.hydration_worker:
+        wait_for_worker(reopened.hydration_worker)
+    qapp.processEvents()
+    assert reopened.count_input.value() == 10**121
+    assert reopened.count_input.text() == "1.0e+121"
+
+    # Change count without saving a DB batch, restart again -> last-used count persists cleanly
+    reopened.count_input.line_edit.setText("2.5e+50")
+    reopened.count_input._commit_from_text()
+    reopened.close()
+
+    reopened2 = MainWindow(db_manager=db_mgr, async_hydration=True)
+    if reopened2.hydration_worker:
+        wait_for_worker(reopened2.hydration_worker)
+    qapp.processEvents()
+    assert reopened2.count_input.value() == 25 * (10**49)
+    assert reopened2.count_input.text() == "2.5e+50"
+    reopened2.close()

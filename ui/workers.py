@@ -175,7 +175,7 @@ class DatabaseLoadWorker(QThread):
     Worker thread for loading/searching batch entries in the background with bounded results.
     """
 
-    finished = Signal(list)  # entries list
+    finished = Signal(object)  # entries list
     error = Signal(str)
 
     def __init__(
@@ -302,7 +302,7 @@ class DatabaseSplitWorker(QThread):
     """
 
     progress = Signal(int, int, str)  # (current, total, message)
-    finished = Signal(dict)           # summary result dict
+    finished = Signal(object)         # summary result dict
     error = Signal(str)
 
     def __init__(
@@ -444,7 +444,7 @@ class DatabaseStatsWorker(QThread):
     paginated, searchable batch metadata without freezing the UI thread.
     """
 
-    finished = Signal(dict)
+    finished = Signal(object)
     error = Signal(str)
 
     def __init__(
@@ -510,7 +510,7 @@ class ReleaseCheckWorker(QThread):
     Non-blocking worker that checks GitHub Releases for newer app versions.
     """
 
-    finished = Signal(dict)
+    finished = Signal(object)
     error = Signal(str)
 
     def __init__(self, current_version: str, api_url: str, parent=None):
@@ -563,7 +563,7 @@ class CloudBackupWorker(QThread):
     """
 
     progress = Signal(int, str)
-    finished = Signal(dict)  # {"dest_file": str, "size_bytes": int, "chunks_copied": int}
+    finished = Signal(object)  # {"dest_file": str, "size_bytes": int, "chunks_copied": int}
     error = Signal(str)
 
     def __init__(
@@ -620,7 +620,7 @@ class CloudDownloadWorker(QThread):
     """
 
     progress = Signal(int, int)       # (downloaded_bytes, total_bytes_or_0)
-    finished = Signal(str, dict)      # (temp_file_path, validation_info)
+    finished = Signal(str, object)    # (temp_file_path, validation_info)
     error = Signal(str)
 
     def __init__(self, share_url: str, parent=None):
@@ -700,7 +700,7 @@ class StartupHydrationWorker(QThread):
     and saved notes off the GUI thread so MainWindow renders immediately.
     """
 
-    finished = Signal(dict)  # {"batch": ..., "codes": ..., "notes": ...}
+    finished = Signal(object)  # {"batch": ..., "codes": ..., "notes": ...}
     error = Signal(str)
 
     def __init__(self, db_manager: DatabaseManager, parent=None):

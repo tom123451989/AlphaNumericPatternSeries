@@ -4,7 +4,7 @@ AlphaNumeric Pattern Series Generator.
 """
 
 APP_NAME = "AlphaNumeric Pattern Series Generator"
-APP_VERSION = "3.0.2"
+APP_VERSION = "3.0.3"
 APP_DEVELOPER = "Chotu TPP"
 APP_USER_MODEL_ID = "ChotuTPP.AlphaNumericPatternSeries.App"
 GITHUB_REPO = "tom123451989/AlphaNumericPatternSeries"

@@ -1308,8 +1308,8 @@ class DatabaseManager:
             cursor.execute("SELECT COUNT(*) FROM generation_batches;")
             batches_count = cursor.fetchone()[0]
 
-            cursor.execute("SELECT COALESCE(SUM(requested_entries), 0) FROM generation_batches;")
-            entries_count = cursor.fetchone()[0]
+            cursor.execute("SELECT requested_entries FROM generation_batches;")
+            entries_count = sum(_decode_db_count(r[0]) for r in cursor.fetchall())
 
             cursor.execute("SELECT DISTINCT starting_code FROM generation_batches ORDER BY starting_code ASC LIMIT 500;")
             starting_codes = [row[0] for row in cursor.fetchall()]
@@ -1485,7 +1485,7 @@ class DatabaseManager:
                             ),
                         )
                         imported_batches += 1
-                        imported_entries += batch_row["requested_entries"]
+                        imported_entries += _decode_db_count(batch_row["requested_entries"])
                         if progress_callback:
                             progress_callback(imported_batches, total_batches)
 
