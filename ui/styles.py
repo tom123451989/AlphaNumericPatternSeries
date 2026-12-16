@@ -412,7 +412,7 @@ QLabel#BadgeLabel {{
 }}
 
 /* Inputs */
-QLineEdit, QSpinBox, QComboBox, QPlainTextEdit, QTextEdit {{
+QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QPlainTextEdit, QTextEdit {{
     background-color: {p['bg_surface_elevated']};
     border: 1px solid {p['border_control']};
     border-radius: 8px;
@@ -430,12 +430,12 @@ QLineEdit#CodeInput {{
     font-weight: 500;
 }}
 
-QLineEdit:focus, QSpinBox:focus, QComboBox:focus, QPlainTextEdit:focus, QTextEdit:focus {{
+QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus, QPlainTextEdit:focus, QTextEdit:focus {{
     border: 2px solid {p['border_focus']};
     padding: 6px 10px;
 }}
 
-QLineEdit:disabled, QSpinBox:disabled, QComboBox:disabled {{
+QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabled {{
     background-color: {p['bg_surface_pressed']};
     color: {p['text_muted']};
     border-color: {p['border_subtle']};
@@ -453,22 +453,22 @@ QComboBox::down-arrow {{
     {down_arrow_rule}
 }}
 
-QSpinBox::up-button, QSpinBox::down-button {{
+QSpinBox::up-button, QSpinBox::down-button, QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {{
     background: transparent;
     border: none;
     border-left: 1px solid {p['border_subtle']};
     width: 22px;
 }}
 
-QSpinBox::up-button:hover, QSpinBox::down-button:hover {{
+QSpinBox::up-button:hover, QSpinBox::down-button:hover, QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover {{
     background-color: {p['bg_surface_hover']};
 }}
 
-QSpinBox::up-arrow {{
+QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{
     {up_arrow_rule}
 }}
 
-QSpinBox::down-arrow {{
+QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{
     {spin_down_rule}
 }}
 

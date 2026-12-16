@@ -102,6 +102,14 @@ _SVG_PATHS: Dict[str, str] = {
         '<path d="M12 4v11M8 11l4 4 4-4" />'
     ),
     "check": '<polyline points="20,6 9,17 4,12" />',
+    "power": (
+        '<path d="M18.36 6.64a9 9 0 1 1-12.73 0" />'
+        '<line x1="12" y1="2" x2="12" y2="12" />'
+    ),
+    "clock": (
+        '<circle cx="12" cy="12" r="9" />'
+        '<polyline points="12,7 12,12 15,14" />'
+    ),
 }
 
 

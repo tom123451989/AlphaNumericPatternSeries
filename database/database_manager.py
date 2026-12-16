@@ -1267,6 +1267,17 @@ class DatabaseManager:
         )
         return True, msg, size_before, size_after
 
+    def flush_wal(self) -> None:
+        """Checkpoint and truncate the SQLite WAL journal safely before power-off."""
+        if not os.path.exists(self.db_path):
+            return
+        try:
+            with self.connection_scope() as conn:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                conn.commit()
+        except Exception:
+            pass
+
     @staticmethod
     def validate_database_file(file_path: str) -> Tuple[bool, str, Dict[str, Any]]:
         """

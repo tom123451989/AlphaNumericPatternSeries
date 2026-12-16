@@ -832,7 +832,7 @@ def test_v2_version_dark_docs_templates_jsonl_and_bounded_auto(qapp, tmp_path, m
     from core.version import APP_VERSION
     from ui.about_dialog import AboutDialog, DocumentationDialog
 
-    assert APP_VERSION == "3.0.3"
+    assert APP_VERSION == "3.0.4"
 
     db_path = str(tmp_path / "v2_features_test.sqlite3")
     db_mgr = DatabaseManager(db_path=db_path)
@@ -841,7 +841,7 @@ def test_v2_version_dark_docs_templates_jsonl_and_bounded_auto(qapp, tmp_path, m
     # Dark documentation dialog styling
     about = AboutDialog(parent=window)
     doc = DocumentationDialog(parent=about)
-    assert "v3.0.3" in doc.browser.toPlainText()
+    assert "v3.0.4" in doc.browser.toPlainText()
     assert "#1E222B" in doc.browser.styleSheet() or "#1e222b" in doc.browser.styleSheet().lower()
     doc.close()
     about.close()
@@ -1169,3 +1169,72 @@ def test_scientific_notation_e121_end_to_end(qapp, tmp_path):
     assert reopened2.count_input.value() == 25 * (10**49)
     assert reopened2.count_input.text() == "2.5e+50"
     reopened2.close()
+
+
+def test_timed_shutdown_saves_unsaved_entries_before_poweroff(qapp, tmp_path):
+    """
+    Verify Timed Auto-Save & Safe System Shutdown:
+    - Cross-platform shutdown command construction & countdown formatting
+    - Arming timer persists shutdown_hours and displays live HH:MM:SS countdown
+    - Expiring timer stops active loops, automatically saves unsaved generated entries
+      to SQLite without modal prompts, flushes WAL, and triggers shutdown hook AFTER saving
+    - Canceling during grace period aborts shutdown cleanly
+    """
+    from core.system_power import build_shutdown_command, execute_system_shutdown, format_countdown
+
+    assert format_countdown(3665) == "01:01:05"
+    assert build_shutdown_command("win32")[:2] == ["shutdown", "/s"]
+    assert build_shutdown_command("linux") == ["shutdown", "-h", "now"]
+    assert build_shutdown_command("darwin")[0] == "osascript"
+    invoked_dry = execute_system_shutdown(dry_run=True)
+    assert len(invoked_dry) > 0
+
+    db_path = str(tmp_path / "timed_shutdown.sqlite3")
+    db_mgr = DatabaseManager(db_path=db_path)
+    window = MainWindow(db_manager=db_mgr)
+
+    shutdown_calls = []
+    window._shutdown_executor = lambda: shutdown_calls.append("POWER_OFF")
+
+    # Arm 2.5h timer and verify persisted hours + active countdown
+    window.shutdown_hours_spin.setValue(2.5)
+    window.toggle_timed_shutdown()
+    assert window._shutdown_timer_active is True
+    assert window.db_manager.get_setting("shutdown_hours") == "2.50"
+    assert ":" in window.perf_tile_shutdown.value_lbl.text()
+
+    # Generate unsaved entries (NOT yet saved to DB)
+    window.start_input.setText("PWR1A")
+    window.count_input.setValue(15)
+    window.generate_series()
+    if window.generation_worker:
+        wait_for_worker(window.generation_worker)
+    assert window.current_batch_saved_id is None
+    assert db_mgr.get_batches_count() == 0
+
+    # Simulate timer reaching zero -> save unsaved entries first, THEN arm grace shutdown
+    window._shutdown_seconds_left = 1
+    window._on_shutdown_tick()
+    if window.save_worker:
+        wait_for_worker(window.save_worker)
+    qapp.processEvents()
+
+    # Unsaved entries were automatically saved before OS shutdown!
+    assert window.current_batch_saved_id is not None
+    assert db_mgr.get_batches_count() == 1
+    latest = db_mgr.get_latest_batch()
+    assert latest["starting_code"] == "PWR1A"
+    assert latest["requested_entries"] == 15
+    assert len(shutdown_calls) == 0  # Grace timer hasn't fired yet
+
+    # Cancel during grace period -> aborts OS shutdown cleanly
+    window.cancel_timed_shutdown()
+    window._finalize_system_shutdown()
+    assert len(shutdown_calls) == 0
+
+    # Re-trigger expiry when already saved -> triggers shutdown hook without duplicate batch
+    window._begin_timed_shutdown_sequence()
+    qapp.processEvents()
+    assert db_mgr.get_batches_count() == 1
+    window._finalize_system_shutdown()
+    assert shutdown_calls == ["POWER_OFF"]

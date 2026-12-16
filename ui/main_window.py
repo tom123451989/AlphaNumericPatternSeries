@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
     QDialog,
+    QDoubleSpinBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -52,6 +53,7 @@ from core.expression_formatter import (
     validate_expression_template,
 )
 from core.sequence_generator import MAX_ENTRIES_LIMIT, format_scale_label, parse_large_count, split_start_code
+from core.system_power import build_shutdown_command, execute_system_shutdown, format_countdown
 from core.version import APP_DEVELOPER, APP_NAME, APP_VERSION, RELEASES_API_URL
 from database.database_manager import DatabaseManager
 from ui.about_dialog import AboutDialog, DocumentationDialog, resolve_asset_file
@@ -165,6 +167,23 @@ class MainWindow(QMainWindow):
             self.db_manager.get_setting("save_sound_enabled", default="1") != "0"
         )
         self._last_sound_time: float = 0.0
+
+        # Timed Save & Safe OS Shutdown state
+        saved_shutdown_hrs = self.db_manager.get_setting("shutdown_hours", default="1.0")
+        try:
+            self.shutdown_hours: float = max(0.01, min(168.0, float(saved_shutdown_hrs)))
+        except ValueError:
+            self.shutdown_hours = 1.0
+        self._shutdown_timer_active: bool = False
+        self._shutdown_seconds_left: int = 0
+        self._shutdown_sequence_active: bool = False
+        self._shutdown_executor = execute_system_shutdown
+        self._shutdown_tick_timer = QTimer(self)
+        self._shutdown_tick_timer.setInterval(1000)
+        self._shutdown_tick_timer.timeout.connect(self._on_shutdown_tick)
+        self._shutdown_grace_timer = QTimer(self)
+        self._shutdown_grace_timer.setSingleShot(True)
+        self._shutdown_grace_timer.timeout.connect(self._finalize_system_shutdown)
 
         self.table_model = SpreadsheetTableModel(self)
         if self.current_expression_template != DEFAULT_EXPRESSION_TEMPLATE:
@@ -492,6 +511,41 @@ class MainWindow(QMainWindow):
 
         secondary_actions.addStretch()
         input_card.body_layout.addLayout(secondary_actions)
+
+        # Dedicated Timed Auto-Save & Safe Shutdown Row (zero button truncation)
+        power_row = QHBoxLayout()
+        power_row.setSpacing(8)
+        power_lbl = QLabel("Shutdown After:")
+        power_lbl.setObjectName("SectionHeader")
+        power_row.addWidget(power_lbl)
+
+        self.shutdown_hours_spin = QDoubleSpinBox()
+        self.shutdown_hours_spin.setRange(0.01, 168.0)
+        self.shutdown_hours_spin.setDecimals(2)
+        self.shutdown_hours_spin.setSingleStep(0.5)
+        self.shutdown_hours_spin.setSuffix(" h")
+        self.shutdown_hours_spin.setValue(self.shutdown_hours)
+        self.shutdown_hours_spin.setFixedWidth(96)
+        self.shutdown_hours_spin.setToolTip(
+            "Hours before automatically saving any unsaved series and safely shutting down the computer"
+        )
+        self.shutdown_hours_spin.valueChanged.connect(self._on_shutdown_hours_changed)
+        power_row.addWidget(self.shutdown_hours_spin)
+
+        self.shutdown_timer_btn = QPushButton("Auto-Shutdown")
+        self.shutdown_timer_btn.setMinimumHeight(34)
+        self.shutdown_timer_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.shutdown_timer_btn.setToolTip(
+            "Arm countdown: After X hours, safely stops workers, saves any unsaved entries to SQLite, and shuts down the PC"
+        )
+        self.shutdown_timer_btn.clicked.connect(self.toggle_timed_shutdown)
+        power_row.addWidget(self.shutdown_timer_btn)
+
+        power_hint = QLabel("Auto-saves unsaved entries first")
+        power_hint.setObjectName("HeaderSubtitle")
+        power_row.addWidget(power_hint)
+        power_row.addStretch()
+        input_card.body_layout.addLayout(power_row)
 
         top_bento.addWidget(input_card, stretch=3)
 
@@ -874,10 +928,12 @@ class MainWindow(QMainWindow):
         self.perf_tile_active = TelemetryTile("Allocated Cores", str(self.cpu_cores))
         self.perf_tile_auto = TelemetryTile("Auto Loop Cycles", "0")
         self.perf_tile_throughput = TelemetryTile("Last Throughput", "-")
+        self.perf_tile_shutdown = TelemetryTile("Power Timer", "Off")
         tiles.addWidget(self.perf_tile_max)
         tiles.addWidget(self.perf_tile_active)
         tiles.addWidget(self.perf_tile_auto)
         tiles.addWidget(self.perf_tile_throughput)
+        tiles.addWidget(self.perf_tile_shutdown)
         cpu_card.body_layout.addLayout(tiles)
 
         self.perf_sparkline = ThroughputSparkline()
@@ -932,6 +988,25 @@ class MainWindow(QMainWindow):
             preset_row.addWidget(btn)
         preset_row.addStretch()
         cpu_card.body_layout.addLayout(preset_row)
+
+        shutdown_row = QHBoxLayout()
+        shutdown_row.setSpacing(8)
+        sd_lbl = QLabel("Safe Shutdown After X Hours:")
+        sd_lbl.setObjectName("SectionHeader")
+        shutdown_row.addWidget(sd_lbl)
+        for h_lbl, h_val in (("0.5h", 0.5), ("1h", 1.0), ("2h", 2.0), ("4h", 4.0), ("8h", 8.0), ("12h", 12.0)):
+            chip = QPushButton(h_lbl)
+            chip.setObjectName("PresetChipBtn")
+            chip.setCursor(Qt.CursorShape.PointingHandCursor)
+            chip.clicked.connect(lambda _chk=False, hv=h_val: self.shutdown_hours_spin.setValue(hv))
+            shutdown_row.addWidget(chip)
+        self.perf_shutdown_btn = QPushButton("Arm Timed Save & Shutdown")
+        self.perf_shutdown_btn.setMinimumHeight(34)
+        self.perf_shutdown_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.perf_shutdown_btn.clicked.connect(self.toggle_timed_shutdown)
+        shutdown_row.addWidget(self.perf_shutdown_btn)
+        shutdown_row.addStretch()
+        cpu_card.body_layout.addLayout(shutdown_row)
 
         arch_note = QLabel(
             "All sequence generation, virtual trillion+/unlimited indexing, SQLite batch writes, database splitting, "
@@ -1089,6 +1164,12 @@ class MainWindow(QMainWindow):
         self.export_jsonl_btn.setIcon(render_svg_icon("export", color=p["text_primary"], size=15))
         self.backup_btn.setIcon(render_svg_icon("save", color=p["text_primary"], size=15))
         self.import_btn.setIcon(render_svg_icon("upload", color=p["text_primary"], size=15))
+        if hasattr(self, "shutdown_timer_btn"):
+            sd_icon_color = "#FFFFFF" if self._shutdown_timer_active else p["text_primary"]
+            self.shutdown_timer_btn.setIcon(render_svg_icon("power", color=sd_icon_color, size=15))
+        if hasattr(self, "perf_shutdown_btn"):
+            sd_icon_color = "#FFFFFF" if self._shutdown_timer_active else p["text_primary"]
+            self.perf_shutdown_btn.setIcon(render_svg_icon("power", color=sd_icon_color, size=15))
 
     def show_toast(
         self,
@@ -1133,6 +1214,7 @@ class MainWindow(QMainWindow):
             ("Accent Color: Amber", "Accent", lambda: self._set_accent("amber")),
             ("Toggle Navigation Rail Collapse", "Ctrl+B", self.nav_rail.toggle_collapsed),
             ("Toggle Auto Continuous Mode", "Auto", self.toggle_auto),
+            ("Toggle Timed Save & Shutdown", "Power", self.toggle_timed_shutdown),
             ("Copy Displayed Rows", "Ctrl+C", self.copy_rows),
             ("Export Full TXT", "Export", self.export_txt),
             ("Export Full CSV", "Export", self.export_csv),
@@ -1434,6 +1516,10 @@ class MainWindow(QMainWindow):
         if displayed_count > 0:
             self.table_view.scrollTo(self.table_model.index(0, 0))
 
+        if self._shutdown_sequence_active:
+            QTimer.singleShot(50, self._continue_timed_shutdown_after_workers)
+            return
+
         if self.is_auto_running:
             self.results_badge.setText(f"Auto Cycle #{self.auto_cycles_completed + 1}: Saving to DB...")
             QTimer.singleShot(60, self.save_to_database)
@@ -1441,6 +1527,8 @@ class MainWindow(QMainWindow):
     def _on_generation_error(self, err_msg: str):
         if self.is_auto_running:
             self.stop_auto()
+        if self._shutdown_sequence_active:
+            self.cancel_timed_shutdown(silent=True)
         self.generate_btn.setEnabled(True)
         self.save_btn.setEnabled(True)
         self.progress_bar.setVisible(False)
@@ -1448,15 +1536,17 @@ class MainWindow(QMainWindow):
         self.header_bar.header_state_badge.setText("Error")
         QMessageBox.critical(self, "Generation Failed", f"Could not generate series:\n{err_msg}")
 
-    def save_to_database(self):
+    def save_to_database(self, silent_unattended: bool = False):
         """
         Verify a generated series exists and persist the batch in a background QThread.
+        When `silent_unattended` is True (used during timed shutdown), avoids blocking on modal confirmations.
         """
         total_count = self.table_model.totalRowCount()
         if total_count == 0:
-            QMessageBox.warning(
-                self, "No Series Generated", "Please generate a series before saving to the database."
-            )
+            if not silent_unattended:
+                QMessageBox.warning(
+                    self, "No Series Generated", "Please generate a series before saving to the database."
+                )
             return
 
         starting_code = self.table_model.get_starting_code()
@@ -1465,6 +1555,8 @@ class MainWindow(QMainWindow):
         mantra_text = self.mantra_input.text().strip()
 
         if self.current_batch_saved_id is not None:
+            if silent_unattended:
+                return
             confirm = QMessageBox.question(
                 self,
                 "Batch Already Saved",
@@ -1480,6 +1572,10 @@ class MainWindow(QMainWindow):
             starting_code, total_count, first_sequence, last_sequence, mantra_text
         )
         if existing_id is not None and self.current_batch_saved_id is None:
+            if silent_unattended:
+                self.current_batch_saved_id = existing_id
+                self.status_saved.setText(f"Save Status: Saved (Batch #{existing_id})")
+                return
             confirm = QMessageBox.question(
                 self,
                 "Duplicate Series Detected",
@@ -1532,6 +1628,10 @@ class MainWindow(QMainWindow):
         self.play_save_completion_sound()
         self._maybe_auto_mirror_to_cloud()
 
+        if self._shutdown_sequence_active:
+            self._schedule_shutdown_grace_period()
+            return
+
         if self.is_auto_running:
             self.auto_cycles_completed += 1
             self.perf_tile_auto.set_value(str(self.auto_cycles_completed))
@@ -1554,7 +1654,7 @@ class MainWindow(QMainWindow):
         mantra_txt = self.mantra_input.text().strip() or "(None)"
         self.show_toast(
             f"Saved Batch #{batch_id}",
-            f"{total_count:,} entries persisted · Mantra: {mantra_txt}",
+            f"{format_scale_label(total_count)} entries persisted · Mantra: {mantra_txt}",
             level="success",
             action_label="View DB",
             action_cb=lambda: self.nav_rail.select_item("database"),
@@ -1563,6 +1663,8 @@ class MainWindow(QMainWindow):
     def _on_save_error(self, err_msg: str):
         if self.is_auto_running:
             self.stop_auto()
+        if self._shutdown_sequence_active:
+            self.cancel_timed_shutdown(silent=True)
         self.save_btn.setEnabled(True)
         self.generate_btn.setEnabled(True)
         self.progress_bar.setVisible(False)
@@ -1706,6 +1808,194 @@ class MainWindow(QMainWindow):
 
         self.generate_series()
 
+    # ------------------------------------------------------------------
+    # Timed Auto-Save & Safe System Shutdown
+    # ------------------------------------------------------------------
+
+    def _on_shutdown_hours_changed(self, value: float) -> None:
+        self.shutdown_hours = max(0.01, min(168.0, float(value)))
+        try:
+            self.db_manager.set_setting("shutdown_hours", f"{self.shutdown_hours:.2f}")
+        except Exception:
+            pass
+
+    def toggle_timed_shutdown(self) -> None:
+        if self._shutdown_timer_active or self._shutdown_sequence_active:
+            self.cancel_timed_shutdown()
+        else:
+            self.start_timed_shutdown()
+
+    def start_timed_shutdown(self, hours: Optional[float] = None) -> None:
+        target_hours = float(hours if hours is not None else self.shutdown_hours_spin.value())
+        target_hours = max(0.01, min(168.0, target_hours))
+        self.shutdown_hours = target_hours
+        if abs(self.shutdown_hours_spin.value() - target_hours) > 1e-4:
+            self.shutdown_hours_spin.blockSignals(True)
+            self.shutdown_hours_spin.setValue(target_hours)
+            self.shutdown_hours_spin.blockSignals(False)
+        self.db_manager.set_setting("shutdown_hours", f"{target_hours:.2f}")
+
+        self._shutdown_seconds_left = max(1, int(round(target_hours * 3600)))
+        self._shutdown_timer_active = True
+        self._shutdown_sequence_active = False
+        self.shutdown_hours_spin.setEnabled(False)
+        self._update_shutdown_timer_ui()
+        self._shutdown_tick_timer.start()
+        self.show_toast(
+            "Shutdown Timer Armed",
+            f"Will save unsaved entries and safely power off in {target_hours:g}h ({format_countdown(self._shutdown_seconds_left)}).",
+            level="info",
+            action_label="Cancel",
+            action_cb=self.cancel_timed_shutdown,
+        )
+
+    def cancel_timed_shutdown(self, silent: bool = False) -> None:
+        was_active = self._shutdown_timer_active or self._shutdown_sequence_active
+        self._shutdown_tick_timer.stop()
+        self._shutdown_grace_timer.stop()
+        self._shutdown_timer_active = False
+        self._shutdown_sequence_active = False
+        self._shutdown_seconds_left = 0
+        self.shutdown_hours_spin.setEnabled(True)
+        self._update_shutdown_timer_ui()
+        if was_active and not silent:
+            self.status_bar.showMessage("Timed system shutdown cancelled.", 4000)
+            self.show_toast("Shutdown Cancelled", "Scheduled auto-save & shutdown aborted.", level="warning")
+
+    def _update_shutdown_timer_ui(self) -> None:
+        p = get_palette(self.current_theme, self.current_accent)
+        if self._shutdown_sequence_active:
+            lbl = "Saving before Shutdown..."
+            for btn in (getattr(self, "shutdown_timer_btn", None), getattr(self, "perf_shutdown_btn", None)):
+                if btn is not None:
+                    btn.setText("Abort Shutdown")
+                    btn.setObjectName("DangerButton")
+                    btn.style().unpolish(btn)
+                    btn.style().polish(btn)
+                    btn.setIcon(render_svg_icon("power", color="#FFFFFF", size=15))
+            if hasattr(self, "perf_tile_shutdown"):
+                self.perf_tile_shutdown.set_value(lbl)
+        elif self._shutdown_timer_active:
+            cd = format_countdown(self._shutdown_seconds_left)
+            if hasattr(self, "shutdown_timer_btn"):
+                self.shutdown_timer_btn.setText(f"Cancel ({cd})")
+                self.shutdown_timer_btn.setObjectName("DangerButton")
+                self.shutdown_timer_btn.style().unpolish(self.shutdown_timer_btn)
+                self.shutdown_timer_btn.style().polish(self.shutdown_timer_btn)
+                self.shutdown_timer_btn.setIcon(render_svg_icon("power", color="#FFFFFF", size=15))
+            if hasattr(self, "perf_shutdown_btn"):
+                self.perf_shutdown_btn.setText(f"Cancel Shutdown ({cd})")
+                self.perf_shutdown_btn.setObjectName("DangerButton")
+                self.perf_shutdown_btn.style().unpolish(self.perf_shutdown_btn)
+                self.perf_shutdown_btn.style().polish(self.perf_shutdown_btn)
+                self.perf_shutdown_btn.setIcon(render_svg_icon("power", color="#FFFFFF", size=15))
+            if hasattr(self, "perf_tile_shutdown"):
+                self.perf_tile_shutdown.set_value(cd)
+        else:
+            if hasattr(self, "shutdown_timer_btn"):
+                self.shutdown_timer_btn.setText("Auto-Shutdown")
+                self.shutdown_timer_btn.setObjectName("")
+                self.shutdown_timer_btn.style().unpolish(self.shutdown_timer_btn)
+                self.shutdown_timer_btn.style().polish(self.shutdown_timer_btn)
+                self.shutdown_timer_btn.setIcon(render_svg_icon("power", color=p["text_primary"], size=15))
+            if hasattr(self, "perf_shutdown_btn"):
+                self.perf_shutdown_btn.setText("Arm Timed Save & Shutdown")
+                self.perf_shutdown_btn.setObjectName("")
+                self.perf_shutdown_btn.style().unpolish(self.perf_shutdown_btn)
+                self.perf_shutdown_btn.style().polish(self.perf_shutdown_btn)
+                self.perf_shutdown_btn.setIcon(render_svg_icon("power", color=p["text_primary"], size=15))
+            if hasattr(self, "perf_tile_shutdown"):
+                self.perf_tile_shutdown.set_value("Off")
+
+    def _on_shutdown_tick(self) -> None:
+        if not self._shutdown_timer_active:
+            return
+        self._shutdown_seconds_left = max(0, self._shutdown_seconds_left - 1)
+        self._update_shutdown_timer_ui()
+        if self._shutdown_seconds_left <= 0:
+            self._shutdown_tick_timer.stop()
+            self._shutdown_timer_active = False
+            self._begin_timed_shutdown_sequence()
+
+    def _begin_timed_shutdown_sequence(self) -> None:
+        """
+        Safely stop future Auto loops, wait for active generation/save workers,
+        save any unsaved generated entries to SQLite, flush WAL, and power down.
+        """
+        self._shutdown_sequence_active = True
+        self._update_shutdown_timer_ui()
+        if self.is_auto_running:
+            self.stop_auto()
+
+        self._persist_count_input()
+        try:
+            if hasattr(self, "embedded_notes_editor") and self.embedded_notes_editor.document().isModified():
+                self._save_embedded_notes()
+        except Exception:
+            pass
+
+        self.results_badge.setText("Auto-saving before shutdown...")
+        self.header_bar.header_state_badge.setText("Preparing Shutdown")
+        self._continue_timed_shutdown_after_workers()
+
+    def _continue_timed_shutdown_after_workers(self) -> None:
+        if not self._shutdown_sequence_active:
+            return
+
+        # Wait without blocking GUI if a generation or save worker is already mid-flight
+        if (self.generation_worker and self.generation_worker.isRunning()) or (
+            self.save_worker and self.save_worker.isRunning()
+        ):
+            QTimer.singleShot(150, self._continue_timed_shutdown_after_workers)
+            return
+
+        # Persist unsaved series silently (never block on duplicate/confirm modal popups)
+        if self.table_model.totalRowCount() > 0 and self.current_batch_saved_id is None:
+            self.save_to_database(silent_unattended=True)
+            if self.save_worker and self.save_worker.isRunning():
+                return
+
+        self._schedule_shutdown_grace_period()
+
+    def _schedule_shutdown_grace_period(self, grace_ms: int = 5000) -> None:
+        if not self._shutdown_sequence_active:
+            return
+
+        if self.cloud_backup_worker and self.cloud_backup_worker.isRunning():
+            QTimer.singleShot(150, lambda: self._schedule_shutdown_grace_period(grace_ms))
+            return
+
+        self.db_manager.flush_wal()
+        self.results_badge.setText("Saved cleanly · Shutting down...")
+        self.header_bar.header_state_badge.setText("Shutting Down")
+        self.show_toast(
+            "Saved & Shutting Down",
+            "All unsaved entries persisted safely to database. System shutdown in 5 seconds.",
+            level="warning",
+            action_label="Cancel",
+            action_cb=self.cancel_timed_shutdown,
+            duration_ms=grace_ms,
+        )
+        self._shutdown_grace_timer.start(grace_ms)
+
+    def _finalize_system_shutdown(self) -> None:
+        if not self._shutdown_sequence_active:
+            return
+        self._shutdown_sequence_active = False
+        self._shutdown_timer_active = False
+        self.db_manager.flush_wal()
+        try:
+            self._shutdown_executor()
+        except Exception as exc:
+            QMessageBox.critical(
+                self,
+                "Shutdown Failed",
+                f"Database entries were saved safely, but system shutdown failed:\n{exc}",
+            )
+            self._update_shutdown_timer_ui()
+            return
+        self.close()
+
     def _init_tray_icon(self) -> None:
         if not QSystemTrayIcon.isSystemTrayAvailable():
             self.tray_icon = None
@@ -1775,6 +2065,10 @@ class MainWindow(QMainWindow):
             self.toast_manager.reposition()
 
     def closeEvent(self, event):
+        self._shutdown_tick_timer.stop()
+        self._shutdown_grace_timer.stop()
+        self._shutdown_timer_active = False
+        self._shutdown_sequence_active = False
         self._persist_count_input()
         if self.is_auto_running:
             self.stop_auto()

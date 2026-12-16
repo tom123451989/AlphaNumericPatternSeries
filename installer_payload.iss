@@ -3,7 +3,7 @@
 ; engine driven silently by installer_gui/installer_app.py.
 
 #define MyAppName "AlphaNumeric Pattern Series Generator"
-#define MyAppVersion "3.0.3"
+#define MyAppVersion "3.0.4"
 #define MyAppPublisher "Chotu TPP"
 #define MyAppExeName "AlphaNumericPatternSeries.exe"
 #define MyAppUserModelID "ChotuTPP.AlphaNumericPatternSeries.App"
