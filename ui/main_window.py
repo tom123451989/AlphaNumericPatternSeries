@@ -56,7 +56,7 @@ from core.sequence_generator import MAX_ENTRIES_LIMIT, format_scale_label, parse
 from core.system_power import build_shutdown_command, execute_system_shutdown, format_countdown
 from core.version import APP_DEVELOPER, APP_NAME, APP_VERSION, RELEASES_API_URL
 from database.database_manager import DatabaseManager
-from ui.about_dialog import AboutDialog, DocumentationDialog, resolve_asset_file
+from ui.about_dialog import AboutDialog, DocumentationDialog, ReleaseUpdateWidget, resolve_asset_file
 from ui.batch_detail_window import BatchDetailWindow
 from ui.cloud_sync_dialog import CloudSyncDialog
 from ui.cpu_cores_dialog import CpuCoresDialog
@@ -65,8 +65,11 @@ from ui.db_chunks_dialog import DbChunksDialog, _fmt_size
 from ui.fluent_widgets import (
     BigIntSpinBox,
     CommandPaletteOverlay,
+    HardwareTelemetryPill,
     ModularCard,
     NavigationRail,
+    OffsetCalculatorDialog,
+    RangeExportDialog,
     TelemetryTile,
     ThroughputSparkline,
     ToastManager,
@@ -89,6 +92,7 @@ from ui.workers import (
     DatabaseSaveWorker,
     DatabaseStatsWorker,
     GenerationWorker,
+    HardwareMonitorWorker,
     ReleaseCheckWorker,
     SeriesExportWorker,
     StartupHydrationWorker,
@@ -123,6 +127,7 @@ class MainWindow(QMainWindow):
         self.release_worker: Optional[ReleaseCheckWorker] = None
         self.cloud_backup_worker: Optional[CloudBackupWorker] = None
         self.hydration_worker: Optional[StartupHydrationWorker] = None
+        self.hw_worker: Optional[HardwareMonitorWorker] = None
         self.tray_icon: Optional[QSystemTrayIcon] = None
         self.notes_window: Optional[NotesWindow] = None
         self._gen_started_at: float = 0.0
@@ -196,6 +201,8 @@ class MainWindow(QMainWindow):
         self._sync_theme_controls(self.current_theme, self.current_accent)
         self._set_theme(self.current_theme, persist=False)
         self._update_preview()
+        self._refresh_mantra_history()
+        self._start_hardware_monitor()
 
         if self._async_hydration:
             self._start_async_hydration()
@@ -240,6 +247,21 @@ class MainWindow(QMainWindow):
         self._update_sound_btn_text()
 
         root_layout.addWidget(self.header_bar)
+
+        # 1b. Live Hardware Telemetry Capsule Strip (CPU, RAM, GPU, Disk)
+        self.hw_telemetry_strip = QFrame(self)
+        self.hw_telemetry_strip.setObjectName("HardwareTelemetryStrip")
+        self.hw_telemetry_strip.setFixedHeight(36)
+        hw_strip_layout = QHBoxLayout(self.hw_telemetry_strip)
+        hw_strip_layout.setContentsMargins(16, 4, 16, 4)
+        hw_strip_layout.setSpacing(8)
+        hw_strip_layout.addStretch()
+        self.hw_telemetry_pill = HardwareTelemetryPill(self.hw_telemetry_strip)
+        hw_strip_layout.addWidget(self.hw_telemetry_pill)
+        hw_strip_layout.addStretch()
+        show_hw = self.db_manager.get_setting("show_hw_telemetry", default="1") != "0"
+        self.hw_telemetry_strip.setVisible(show_hw)
+        root_layout.addWidget(self.hw_telemetry_strip)
 
         # 2. Body Area: Collapsible Left Navigation Rail + Multi-Page Workspace
         body_row = QHBoxLayout()
@@ -327,8 +349,9 @@ class MainWindow(QMainWindow):
         saved_mantra = self.db_manager.get_setting("mantra_text", default="")
         self.mantra_input.setText(saved_mantra)
         self.mantra_input.textChanged.connect(self._on_mantra_text_changed)
-        mantra_hint = QLabel("Persisted across sessions and stamped onto saved SQLite batches")
+        mantra_hint = QLabel("Persisted across sessions & DB batches")
         mantra_hint.setObjectName("HeaderSubtitle")
+        mantra_hint.setWordWrap(True)
         mantra_col.addWidget(mantra_lbl)
         mantra_col.addWidget(self.mantra_input)
         mantra_col.addWidget(mantra_hint)
@@ -336,17 +359,29 @@ class MainWindow(QMainWindow):
 
         mantra_action_col = QVBoxLayout()
         mantra_action_col.setSpacing(4)
-        mantra_action_lbl = QLabel("Persistence")
+        mantra_action_lbl = QLabel("Persistence & Quick Pick")
         mantra_action_lbl.setObjectName("SectionHeader")
+
+        mantra_btns_row = QHBoxLayout()
+        mantra_btns_row.setSpacing(6)
         self.save_mantra_btn = QPushButton("Save Mantra")
         self.save_mantra_btn.setMinimumHeight(36)
         self.save_mantra_btn.clicked.connect(self._manual_save_mantra)
+        mantra_btns_row.addWidget(self.save_mantra_btn)
+
+        self.mantra_preset_combo = QComboBox()
+        self.mantra_preset_combo.setMinimumHeight(36)
+        self.mantra_preset_combo.setMinimumWidth(125)
+        self.mantra_preset_combo.setToolTip("Reuse previously saved Mantra / Doc Text from database")
+        self.mantra_preset_combo.currentIndexChanged.connect(self._on_mantra_preset_selected)
+        mantra_btns_row.addWidget(self.mantra_preset_combo)
+
         self.mantra_status_lbl = QLabel("Auto-saved to DB")
         self.mantra_status_lbl.setObjectName("HeaderSubtitle")
         mantra_action_col.addWidget(mantra_action_lbl)
-        mantra_action_col.addWidget(self.save_mantra_btn)
+        mantra_action_col.addLayout(mantra_btns_row)
         mantra_action_col.addWidget(self.mantra_status_lbl)
-        mantra_row.addLayout(mantra_action_col, stretch=1)
+        mantra_row.addLayout(mantra_action_col, stretch=2)
 
         input_card.body_layout.addLayout(mantra_row)
 
@@ -640,6 +675,12 @@ class MainWindow(QMainWindow):
         self.cpu_cores_btn.setToolTip("Configure CPU cores and threads used for parallel generation")
         self.cpu_cores_btn.clicked.connect(self.open_cpu_cores_dialog)
         tools_row2.addWidget(self.cpu_cores_btn)
+
+        self.offset_calc_btn = QPushButton("Peek #N...")
+        self.offset_calc_btn.setMinimumHeight(34)
+        self.offset_calc_btn.setToolTip("Compute exact sequence code & formula at any index #N in O(1) time")
+        self.offset_calc_btn.clicked.connect(self.open_offset_calculator)
+        tools_row2.addWidget(self.offset_calc_btn)
         tools_row2.addStretch()
 
         formula_card.body_layout.addLayout(tools_row2)
@@ -671,6 +712,8 @@ class MainWindow(QMainWindow):
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.table_view.setColumnWidth(0, 176)
+        self.table_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table_view.customContextMenuRequested.connect(self._on_main_table_context_menu)
 
         results_card.body_layout.addWidget(self.table_view, stretch=1)
 
@@ -697,6 +740,12 @@ class MainWindow(QMainWindow):
         self.export_jsonl_btn.setMinimumHeight(34)
         self.export_jsonl_btn.clicked.connect(self.export_jsonl)
         export_bar.addWidget(self.export_jsonl_btn)
+
+        self.export_range_btn = QPushButton("Export Range...")
+        self.export_range_btn.setMinimumHeight(34)
+        self.export_range_btn.setToolTip("Export a specific entry slice (From # to To #) to TXT, CSV, or JSONL")
+        self.export_range_btn.clicked.connect(self.export_range)
+        export_bar.addWidget(self.export_range_btn)
 
         export_bar.addStretch()
         results_card.body_layout.addLayout(export_bar)
@@ -1063,20 +1112,15 @@ class MainWindow(QMainWindow):
         open_docs_btn.clicked.connect(self._open_full_docs_direct)
         btn_row.addWidget(open_docs_btn)
 
-        self.check_updates_btn = QPushButton("Check for Updates")
-        self.check_updates_btn.setMinimumHeight(36)
-        self.check_updates_btn.clicked.connect(self.check_for_updates)
-        btn_row.addWidget(self.check_updates_btn)
-
         btn_row.addStretch()
         about_card.body_layout.addLayout(btn_row)
-
-        self.update_status_lbl = QLabel(f"Installed version: v{APP_VERSION} (100% Offline Standalone)")
-        self.update_status_lbl.setObjectName("HeaderSubtitle")
-        self.update_status_lbl.setOpenExternalLinks(True)
-        about_card.body_layout.addWidget(self.update_status_lbl)
-
         layout.addWidget(about_card)
+
+        self.about_updater_widget = ReleaseUpdateWidget(parent=self)
+        self.check_updates_btn = self.about_updater_widget.check_btn
+        self.update_status_lbl = self.about_updater_widget.status_lbl
+        layout.addWidget(self.about_updater_widget)
+
         layout.addStretch()
         return page
 
@@ -1138,6 +1182,8 @@ class MainWindow(QMainWindow):
             self.table_view.viewport().update()
         if hasattr(self, "perf_sparkline"):
             self.perf_sparkline.apply_theme(theme_mode, self.current_accent)
+        if hasattr(self, "hw_telemetry_pill"):
+            self.hw_telemetry_pill.apply_theme(theme_mode, self.current_accent)
         self._apply_button_icons(theme_mode)
 
     def _set_accent(self, accent_key: str, persist: bool = True) -> None:
@@ -1215,6 +1261,10 @@ class MainWindow(QMainWindow):
             ("Toggle Navigation Rail Collapse", "Ctrl+B", self.nav_rail.toggle_collapsed),
             ("Toggle Auto Continuous Mode", "Auto", self.toggle_auto),
             ("Toggle Timed Save & Shutdown", "Power", self.toggle_timed_shutdown),
+            ("Toggle Live Hardware Telemetry Pill", "Sensors", self.toggle_hw_telemetry),
+            ("Open O(1) Offset #N Calculator", "Peek", self.open_offset_calculator),
+            ("Export Custom Range Slice...", "Slice", self.export_range),
+            ("Check for Updates (GitHub Releases)", "Update", self.check_for_updates),
             ("Copy Displayed Rows", "Ctrl+C", self.copy_rows),
             ("Export Full TXT", "Export", self.export_txt),
             ("Export Full CSV", "Export", self.export_csv),
@@ -1313,12 +1363,101 @@ class MainWindow(QMainWindow):
     def _manual_save_mantra(self):
         text = self.mantra_input.text()
         self.db_manager.set_setting("mantra_text", text)
+        self.db_manager.save_mantra_preset(text)
+        self._refresh_mantra_history()
         self.mantra_status_lbl.setText("Persistently saved!")
         self.show_toast(
             "Mantra / Doc Text Saved",
             f"Saved \"{text or '(empty)'}\" for future sessions and batches.",
             level="success",
         )
+
+    def _refresh_mantra_history(self) -> None:
+        if not hasattr(self, "mantra_preset_combo"):
+            return
+        try:
+            items = self.db_manager.get_saved_mantras(limit=40)
+        except Exception:
+            items = []
+        self.mantra_preset_combo.blockSignals(True)
+        self.mantra_preset_combo.clear()
+        self.mantra_preset_combo.addItem("History...", "")
+        for txt in items:
+            disp = (txt[:28] + "…") if len(txt) > 31 else txt
+            self.mantra_preset_combo.addItem(disp, txt)
+        self.mantra_preset_combo.setCurrentIndex(0)
+        self.mantra_preset_combo.blockSignals(False)
+
+    def _on_mantra_preset_selected(self, index: int) -> None:
+        chosen = self.mantra_preset_combo.itemData(index)
+        if not chosen:
+            return
+        self.mantra_input.setText(str(chosen))
+        self.mantra_preset_combo.blockSignals(True)
+        self.mantra_preset_combo.setCurrentIndex(0)
+        self.mantra_preset_combo.blockSignals(False)
+
+    def _start_hardware_monitor(self) -> None:
+        if self.hw_worker and self.hw_worker.isRunning():
+            return
+        self.hw_worker = HardwareMonitorWorker(interval_ms=2000, parent=self)
+        self.hw_worker.sample_ready.connect(self._on_hw_snapshot)
+        self.hw_worker.start()
+
+    def _on_hw_snapshot(self, snapshot) -> None:
+        if hasattr(self, "hw_telemetry_pill"):
+            self.hw_telemetry_pill.update_snapshot(snapshot)
+
+    def toggle_hw_telemetry(self) -> None:
+        if not hasattr(self, "hw_telemetry_strip"):
+            return
+        new_vis = self.hw_telemetry_strip.isHidden()
+        self.hw_telemetry_strip.setVisible(new_vis)
+        self.db_manager.set_setting("show_hw_telemetry", "1" if new_vis else "0")
+        if new_vis:
+            self._start_hardware_monitor()
+        elif self.hw_worker and self.hw_worker.isRunning():
+            self.hw_worker.stop()
+            self.hw_worker.wait(800)
+
+    def open_offset_calculator(self) -> None:
+        tmpl = (
+            None
+            if self.current_expression_template == DEFAULT_EXPRESSION_TEMPLATE
+            else self.current_expression_template
+        )
+        dlg = OffsetCalculatorDialog(
+            start_value=self.start_input.text().strip() or "A1JAVRIP",
+            template=tmpl,
+            parent=self,
+        )
+        dlg.exec()
+
+    def _on_main_table_context_menu(self, pos) -> None:
+        idx = self.table_view.indexAt(pos)
+        if not idx.isValid() or idx.row() < 0 or idx.row() >= self.table_model.rowCount():
+            return
+        seq, expr = self.table_model.get_row(idx.row())
+        menu = QMenu(self)
+        act_seq = menu.addAction(f"Copy Sequence ({seq[:24]})")
+        act_expr = menu.addAction("Copy Formatted Expression")
+        act_row = menu.addAction("Copy Full Row (TSV)")
+        menu.addSeparator()
+        act_use = menu.addAction("Use as Starting Value")
+        chosen = menu.exec(self.table_view.viewport().mapToGlobal(pos))
+        if chosen == act_seq:
+            QGuiApplication.clipboard().setText(seq)
+            self.show_toast("Sequence Copied", seq, level="success", duration_ms=2200)
+        elif chosen == act_expr:
+            QGuiApplication.clipboard().setText(expr)
+            self.show_toast("Expression Copied", expr[:80], level="success", duration_ms=2200)
+        elif chosen == act_row:
+            QGuiApplication.clipboard().setText(f"{seq}\t{expr}")
+            self.show_toast("Row Copied", seq, level="success", duration_ms=2200)
+        elif chosen == act_use:
+            self.start_input.setText(seq)
+            self._update_preview()
+            self.show_toast("Starting Value Updated", f"Next start set to {seq}", level="info", duration_ms=2500)
 
     def _on_count_input_changed(self, value: int) -> None:
         val = max(1, int(value))
@@ -1627,6 +1766,7 @@ class MainWindow(QMainWindow):
         self.header_bar.header_state_badge.setText(f"Saved #{batch_id}")
         self.play_save_completion_sound()
         self._maybe_auto_mirror_to_cloud()
+        self._refresh_mantra_history()
 
         if self._shutdown_sequence_active:
             self._schedule_shutdown_grace_period()
@@ -2086,6 +2226,11 @@ class MainWindow(QMainWindow):
             self.db_stats_worker.wait(1000)
         if self.release_worker and self.release_worker.isRunning():
             self.release_worker.wait(1000)
+        if hasattr(self, "about_updater_widget"):
+            self.about_updater_widget.stop_workers()
+        if self.hw_worker and self.hw_worker.isRunning():
+            self.hw_worker.stop()
+            self.hw_worker.wait(1200)
         if self.cloud_backup_worker and self.cloud_backup_worker.isRunning():
             self.cloud_backup_worker.wait(2000)
         if self.tray_icon is not None:
@@ -2389,31 +2534,9 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Export Failed", f"Could not write notes file:\n{exc}")
 
     def check_for_updates(self) -> None:
-        """Check GitHub Releases asynchronously without blocking the UI thread."""
-        if self.release_worker and self.release_worker.isRunning():
-            return
-        self.check_updates_btn.setEnabled(False)
-        self.update_status_lbl.setText("Checking GitHub Releases...")
-        self.release_worker = ReleaseCheckWorker(APP_VERSION, RELEASES_API_URL, parent=self)
-        self.release_worker.finished.connect(self._on_release_check_finished)
-        self.release_worker.error.connect(self._on_release_check_error)
-        self.release_worker.start()
-
-    def _on_release_check_finished(self, info: Dict[str, Any]) -> None:
-        self.check_updates_btn.setEnabled(True)
-        latest = info.get("latest_tag") or f"v{APP_VERSION}"
-        url = info.get("html_url", "")
-        if info.get("update_available"):
-            link_part = f' — <a href="{url}">Download {latest}</a>' if url else ""
-            self.update_status_lbl.setText(f"New update available: {latest} (Installed: v{APP_VERSION}){link_part}")
-        else:
-            self.update_status_lbl.setText(f"You are running the latest version (v{APP_VERSION}).")
-
-    def _on_release_check_error(self, err_msg: str) -> None:
-        self.check_updates_btn.setEnabled(True)
-        self.update_status_lbl.setText(
-            f"Update check unavailable (offline or network unreachable): {err_msg}"
-        )
+        """Check GitHub Releases asynchronously via shared ReleaseUpdateWidget."""
+        if hasattr(self, "about_updater_widget"):
+            self.about_updater_widget.check_for_updates()
 
     def open_database_viewer(self):
         db_win = DatabaseWindow(self.db_manager, parent=self)
@@ -2588,14 +2711,31 @@ class MainWindow(QMainWindow):
             duration_ms=2800,
         )
 
-    def _start_background_export(self, file_path: str, fmt: str) -> None:
-        total = self.table_model.totalRowCount()
+    def _start_background_export(
+        self,
+        file_path: str,
+        fmt: str,
+        start_k: int = 1,
+        end_k: Optional[int] = None,
+    ) -> None:
+        total_series = self.table_model.totalRowCount()
+        if end_k is not None:
+            k1 = max(1, int(start_k))
+            k2 = min(total_series, int(end_k))
+            export_total = max(0, k2 - k1 + 1)
+            entries_iter = self.table_model.iter_entries_slice(k1, k2)
+        else:
+            export_total = total_series
+            entries_iter = self.table_model.iter_entries()
+
         start_val = self.table_model.get_starting_code() or "series"
         mantra = self.mantra_input.text().strip()
 
         self.export_txt_btn.setEnabled(False)
         self.export_csv_btn.setEnabled(False)
         self.export_jsonl_btn.setEnabled(False)
+        if hasattr(self, "export_range_btn"):
+            self.export_range_btn.setEnabled(False)
         self.progress_bar.setVisible(True)
         self.cancel_worker_btn.setVisible(True)
         self.progress_bar.setRange(0, 1000)
@@ -2603,8 +2743,8 @@ class MainWindow(QMainWindow):
         self.results_badge.setText(f"Exporting {fmt.upper()}...")
 
         self.export_worker = SeriesExportWorker(
-            entries_iter=self.table_model.iter_entries(),
-            total=total,
+            entries_iter=entries_iter,
+            total=export_total,
             start_val=start_val,
             mantra=mantra,
             file_path=file_path,
@@ -2622,6 +2762,8 @@ class MainWindow(QMainWindow):
         self.export_txt_btn.setEnabled(True)
         self.export_csv_btn.setEnabled(True)
         self.export_jsonl_btn.setEnabled(True)
+        if hasattr(self, "export_range_btn"):
+            self.export_range_btn.setEnabled(True)
         self.progress_bar.setVisible(False)
         self.cancel_worker_btn.setVisible(False)
         self.results_badge.setText(f"Exported {written:,} rows")
@@ -2637,10 +2779,39 @@ class MainWindow(QMainWindow):
         self.export_txt_btn.setEnabled(True)
         self.export_csv_btn.setEnabled(True)
         self.export_jsonl_btn.setEnabled(True)
+        if hasattr(self, "export_range_btn"):
+            self.export_range_btn.setEnabled(True)
         self.progress_bar.setVisible(False)
         self.cancel_worker_btn.setVisible(False)
         self.results_badge.setText("Export failed")
         QMessageBox.critical(self, "Export Failed", f"Could not export file:\n{err_msg}")
+
+    def export_range(self):
+        total = self.table_model.totalRowCount()
+        if total == 0:
+            self.show_toast("Nothing to Export", "Generate a series first.", level="warning")
+            return
+        dlg = RangeExportDialog(total, formats=("txt", "csv", "jsonl"), parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        fmt = dlg.selected_format
+        ext_map = {
+            "txt": ("Text Files (*.txt);;All Files (*.*)", "Export Range to TXT"),
+            "csv": ("CSV Files (*.csv);;All Files (*.*)", "Export Range to CSV"),
+            "jsonl": ("JSON Lines (*.jsonl);;All Files (*.*)", "Export Range to JSONL"),
+        }
+        filter_str, title = ext_map.get(fmt, ("All Files (*.*)", "Export Range"))
+        start_val = self.table_model.get_starting_code() or "series"
+        default_name = f"series_{start_val}_slice_{dlg.selected_start}_{dlg.selected_end}.{fmt}"
+        file_path, _ = QFileDialog.getSaveFileName(self, title, default_name, filter_str)
+        if not file_path:
+            return
+        self._start_background_export(
+            file_path,
+            fmt=fmt,
+            start_k=dlg.selected_start,
+            end_k=dlg.selected_end,
+        )
 
     def export_txt(self):
         total = self.table_model.totalRowCount()

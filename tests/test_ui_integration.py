@@ -43,6 +43,22 @@ def mock_messagebox(monkeypatch):
     monkeypatch.setattr(QMessageBox, "question", lambda *args, **kwargs: QMessageBox.StandardButton.Yes)
 
 
+@pytest.fixture(autouse=True)
+def cleanup_qt_windows_after_test(qapp):
+    """Ensure every test's top-level windows and QThreads shut down before the next test starts."""
+    yield
+    from PySide6.QtCore import QEvent
+
+    for widget in list(qapp.topLevelWidgets()):
+        try:
+            widget.close()
+            widget.deleteLater()
+        except Exception:
+            pass
+    QCoreApplication.sendPostedEvents(None, int(QEvent.Type.DeferredDelete))
+    qapp.processEvents()
+
+
 @pytest.fixture
 def temp_db_path(tmp_path):
     return str(tmp_path / "test_ui.sqlite3")
@@ -832,7 +848,7 @@ def test_v2_version_dark_docs_templates_jsonl_and_bounded_auto(qapp, tmp_path, m
     from core.version import APP_VERSION
     from ui.about_dialog import AboutDialog, DocumentationDialog
 
-    assert APP_VERSION == "3.0.4"
+    assert APP_VERSION == "4.0.0"
 
     db_path = str(tmp_path / "v2_features_test.sqlite3")
     db_mgr = DatabaseManager(db_path=db_path)
@@ -841,7 +857,7 @@ def test_v2_version_dark_docs_templates_jsonl_and_bounded_auto(qapp, tmp_path, m
     # Dark documentation dialog styling
     about = AboutDialog(parent=window)
     doc = DocumentationDialog(parent=about)
-    assert "v3.0.4" in doc.browser.toPlainText()
+    assert "v4.0.0" in doc.browser.toPlainText()
     assert "#1E222B" in doc.browser.styleSheet() or "#1e222b" in doc.browser.styleSheet().lower()
     doc.close()
     about.close()
@@ -1238,3 +1254,192 @@ def test_timed_shutdown_saves_unsaved_entries_before_poweroff(qapp, tmp_path):
     assert db_mgr.get_batches_count() == 1
     window._finalize_system_shutdown()
     assert shutdown_calls == ["POWER_OFF"]
+    window.close()
+
+
+def test_v4_icon_hardware_pill_updater_slice_export_and_mantra_picker(qapp, tmp_path, monkeypatch):
+    """
+    Verify v4.0.0 additions:
+    - Anti-aliased v4 icon assets & TopHeaderBar logo badge pixmap
+    - HardwareSnapshot formatting, HardwareMonitor graceful fallback, and telemetry pill toggle
+    - ReleaseCheckWorker asset selection + mocked ReleaseDownloadWorker & installer launcher
+    - O(1) lookup_code_at_offset (1e+121) & OffsetCalculatorDialog
+    - Bounded Range Slice CSV export & RangeExportDialog
+    - Persistent Mantra Quick-Pick dropdown
+    """
+    import io
+    import json
+    import os
+    import urllib.request
+    from PySide6.QtGui import QImage
+    from core.hardware_monitor import HardwareMonitor, HardwareSnapshot
+    from core.sequence_generator import lookup_code_at_offset
+    from ui.about_dialog import AboutDialog
+    from ui.fluent_widgets import OffsetCalculatorDialog, RangeExportDialog
+    from ui.workers import ReleaseCheckWorker
+
+    # 1. Verify v4 icon assets
+    icon_png = os.path.abspath("assets/app_icon.png")
+    icon_ico = os.path.abspath("assets/app_icon.ico")
+    assert os.path.isfile(icon_png)
+    assert os.path.isfile(icon_ico) and os.path.getsize(icon_ico) > 10_000
+    img = QImage(icon_png)
+    assert not img.isNull() and img.width() == 512 and img.height() == 512
+
+    # 2. Hardware telemetry snapshot formatting & live sample fallback
+    snap = HardwareSnapshot(
+        cpu_pct=33,
+        cpu_temp_c=47,
+        ram_pct=73,
+        ram_temp_c=None,
+        gpu_pct=5,
+        gpu_temp_c=49,
+        hdd_pct=3,
+        hdd_temp_c=33,
+    )
+    pill_text = snap.format_pill_text()
+    assert pill_text == "CPU 33% 47°C  •  RAM 73% --°C  •  GPU 5% 49°C  •  HDD 3% 33°C"
+    live_snap = HardwareMonitor().sample()
+    assert "CPU " in live_snap.format_pill_text()
+
+    # 3. O(1) Offset calculator & extreme notation
+    seq_code, src_code, expr = lookup_code_at_offset("A1A", 10**121)
+    assert seq_code and src_code and "[knuth arrow" in expr
+
+    db_path = str(tmp_path / "v4_features.sqlite3")
+    db_mgr = DatabaseManager(db_path=db_path)
+    db_mgr.save_mantra_preset("Om Namo Narayanaya")
+    db_mgr.save_mantra_preset("Alpha Test Mantra")
+
+    window = MainWindow(db_manager=db_mgr)
+    assert window.header_bar.logo_badge.pixmap() is not None
+    assert not window.header_bar.logo_badge.pixmap().isNull()
+
+    # Toggle telemetry pill visibility & verify persistence
+    window._on_hw_snapshot(snap)
+    assert window.hw_telemetry_pill.text_lbl.text() == pill_text
+    assert not window.hw_telemetry_strip.isHidden()
+    window.toggle_hw_telemetry()
+    assert window.hw_telemetry_strip.isHidden()
+    assert db_mgr.get_setting("show_hw_telemetry") == "0"
+    window.toggle_hw_telemetry()
+    assert not window.hw_telemetry_strip.isHidden()
+
+    # 4. Mantra Quick-Pick selection populates input
+    combo = window.mantra_preset_combo
+    assert combo.count() >= 3
+    idx_alpha = combo.findData("Alpha Test Mantra")
+    assert idx_alpha > 0
+    combo.setCurrentIndex(idx_alpha)
+    assert window.mantra_input.text() == "Alpha Test Mantra"
+
+    # 5. OffsetCalculatorDialog quick lookup
+    calc_dlg = OffsetCalculatorDialog("A1A", parent=window)
+    calc_dlg.index_spin.setValue(27)
+    calc_dlg.recompute()
+    assert "A1AB" in calc_dlg.seq_result_lbl.text()
+    calc_dlg.close()
+
+    # 6. RangeExportDialog + bounded slice CSV export (entries 5..10)
+    window.start_input.setText("SLICE1A")
+    window.count_input.setValue(20)
+    window.generate_series()
+    if window.generation_worker:
+        wait_for_worker(window.generation_worker)
+
+    range_dlg = RangeExportDialog(20, formats=("txt", "csv", "jsonl"), parent=window)
+    range_dlg.from_spin.setValue(5)
+    range_dlg.to_spin.setValue(10)
+    range_dlg._on_accept()
+    assert range_dlg.selected_start == 5 and range_dlg.selected_end == 10
+
+    slice_csv = str(tmp_path / "slice_5_10.csv")
+    window._start_background_export(slice_csv, fmt="csv", start_k=5, end_k=10)
+    if window.export_worker:
+        wait_for_worker(window.export_worker)
+    with open(slice_csv, "r", encoding="utf-8") as fh:
+        lines = [line.strip() for line in fh.readlines() if line.strip()]
+    # Header + 6 data rows (#5 through #10 inclusive)
+    assert len(lines) == 7
+    expected_fifth, _, _ = lookup_code_at_offset("SLICE1A", 5)
+    assert expected_fifth in lines[1]
+
+    # 7. Platform asset selector + AboutDialog ReleaseUpdateWidget download & launch
+    assets = [
+        {
+            "name": "AlphaNumericPatternSeries_4.1.0_Ubuntu_amd64.deb",
+            "browser_download_url": "https://github.com/tom123451989/AlphaNumericPatternSeries/releases/download/v4.1.0/app.deb",
+            "size": 1024,
+        },
+        {
+            "name": "AlphaNumericPatternSeries_Setup.exe",
+            "browser_download_url": "https://github.com/tom123451989/AlphaNumericPatternSeries/releases/download/v4.1.0/Setup.exe",
+            "size": 2048,
+        },
+        {
+            "name": "AlphaNumericPatternSeries_macOS_Installer.dmg",
+            "browser_download_url": "https://github.com/tom123451989/AlphaNumericPatternSeries/releases/download/v4.1.0/app.dmg",
+            "size": 1536,
+        },
+    ]
+    url_win, name_win, _ = ReleaseCheckWorker.select_platform_asset(assets, platform="win32")
+    assert name_win == "AlphaNumericPatternSeries_Setup.exe" and url_win.endswith("Setup.exe")
+    _, name_deb, _ = ReleaseCheckWorker.select_platform_asset(assets, platform="linux")
+    assert name_deb.endswith(".deb")
+    _, name_mac, _ = ReleaseCheckWorker.select_platform_asset(assets, platform="darwin")
+    assert name_mac.endswith(".dmg")
+
+    fake_release_json = json.dumps(
+        {
+            "tag_name": "v9.9.9",
+            "html_url": "https://github.com/tom123451989/AlphaNumericPatternSeries/releases/tag/v9.9.9",
+            "assets": [
+                {
+                    "name": "AlphaNumericPatternSeries_Setup.exe",
+                    "browser_download_url": "https://github.com/tom123451989/AlphaNumericPatternSeries/releases/download/v9.9.9/AlphaNumericPatternSeries_Setup.exe",
+                    "size": 6,
+                }
+            ],
+        }
+    ).encode("utf-8")
+    fake_exe_bytes = b"MZ\x90\x00\x03\x00" + b"\x00" * 64
+
+    class _FakeHttpResp:
+        def __init__(self, payload: bytes):
+            self._buf = io.BytesIO(payload)
+            self.headers = {"Content-Length": str(len(payload))}
+
+        def read(self, n=-1):
+            return self._buf.read(n)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def _fake_urlopen(req, timeout=8):
+        req_url = getattr(req, "full_url", str(req))
+        if req_url.endswith(".exe"):
+            return _FakeHttpResp(fake_exe_bytes)
+        return _FakeHttpResp(fake_release_json)
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    monkeypatch.setattr(QApplication, "quit", lambda *a: None)
+
+    about = AboutDialog(parent=window)
+    launched = []
+    about.update_widget._installer_launcher = lambda path: launched.append(path)
+    about.update_widget.check_for_updates()
+    wait_for_worker(about.update_widget.check_worker)
+    assert not about.update_widget.install_btn.isHidden()
+
+    about.update_widget.download_and_install()
+    wait_for_worker(about.update_widget.download_worker)
+    assert len(launched) == 1 and os.path.isfile(launched[0])
+    try:
+        os.remove(launched[0])
+    except OSError:
+        pass
+    about.close()
+    window.close()

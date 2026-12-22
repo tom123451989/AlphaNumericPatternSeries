@@ -146,3 +146,12 @@ UI rendering stays strictly isolated from compute and disk I/O via `PySide6.QtCo
 - **Command Palette (`Ctrl+K`, `CommandPalette`)**: Frameless modal quick-action switcher filtering views, accents, generation, exports, cloud sync, and tray actions.
 - **Sequence Monospace Badges & Throughput Sparkline**: `SequenceCellDelegate` highlights Sequence codes in rounded Cascadia Mono badges; `ThroughputSparkline` charts recent worker rates (`entries/sec`) on the Compute view.
 - **Dedicated System Tray Control**: Top Header **Tray** button minimizes to `QSystemTrayIcon` without hijacking standard window close behavior.
+
+---
+
+## 7. v4.0 Precision Telemetry & Quick Actions
+
+- **Anti-Aliased Fluent App Icon (`assets/app_icon.png`, `assets/app_icon.ico`)**: High-DPI vector-rendered rounded squircle in cobalt-to-royal blue with a deep navy inner plate, `A1` typography, cyan horizon highlight, and crisp geometric `∑ →` symbol, embedded across the window icon, installers, and `TopHeaderBar`.
+- **Live Hardware Telemetry Pill (`HardwareTelemetryPill`)**: Compact glassmorphic capsule (`CPU % °C • RAM % °C • GPU % °C • HDD % °C`) embedded cleanly in the Top Header strip, driven asynchronously every 2 seconds by `HardwareMonitorWorker` with graceful `--%`/`--°C` fallbacks and toggleable via Settings.
+- **In-App Updater (`ReleaseUpdateWidget`)**: Embedded inside both `AboutDialog` and the `About & Docs` page, checking GitHub Releases, selecting the matching platform installer (`.exe` / `.deb` / `.dmg`), streaming downloads with progress & PE/header verification, and launching the installer upon confirmation.
+- **Power Utilities**: Non-blocking `RangeExportDialog` (`From #`–`To #` CSV slice streaming), $O(1)$ `OffsetCalculatorDialog` (`Peek #N...`), persistent SQLite **Mantra Quick-Pick** combobox, and right-click table row context menus.

@@ -573,7 +573,7 @@ class DatabaseWindow(QDialog):
             return
 
         self.export_progress = QProgressDialog(
-            f"Exporting {total:,} entries...", "Cancel", 0, max(1, total), self
+            f"Exporting {format_scale_label(total)} entries...", "Cancel", 0, 1000, self
         )
         self.export_progress.setWindowModality(Qt.WindowModality.WindowModal)
         self.export_progress.setMinimumDuration(0)
@@ -590,7 +590,8 @@ class DatabaseWindow(QDialog):
 
     def _on_export_progress(self, written: int, total: int):
         if self.export_progress:
-            self.export_progress.setValue(min(written, total))
+            permille = min(1000, max(0, (int(written) * 1000) // int(total))) if total > 0 else 0
+            self.export_progress.setValue(permille)
             self.export_progress.setLabelText(f"Exported {written:,} of {total:,} entries...")
 
     def _on_export_finished(self, written: int, file_path: str):

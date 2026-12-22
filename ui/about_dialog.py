@@ -8,7 +8,9 @@ Displays:
 """
 
 import os
+import subprocess
 import sys
+from typing import Any, Dict, Optional
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QPixmap
 from PySide6.QtWidgets import (
@@ -17,14 +19,16 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QTextBrowser,
     QVBoxLayout,
 )
 
 
-from core.version import APP_DEVELOPER, APP_NAME, APP_VERSION, GITHUB_URL
+from core.version import APP_DEVELOPER, APP_NAME, APP_VERSION, GITHUB_URL, RELEASES_API_URL
 from ui.styles import apply_windows_titlebar_theme, detect_active_theme_mode, get_palette
+from ui.workers import ReleaseCheckWorker, ReleaseDownloadWorker
 
 
 def resolve_asset_file(filename: str) -> str:
@@ -127,6 +131,191 @@ class DocumentationDialog(QDialog):
             )
 
 
+def _launch_installer_file(file_path: str) -> None:
+    """Launch a downloaded platform installer cleanly and safely."""
+    if not file_path or not os.path.isfile(file_path):
+        raise FileNotFoundError(f"Installer file not found: {file_path}")
+    if sys.platform.startswith("win"):
+        os.startfile(file_path)  # type: ignore[attr-defined]
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", file_path])
+    else:
+        QDesktopServices.openUrl(QUrl.fromLocalFile(file_path))
+
+
+class ReleaseUpdateWidget(QFrame):
+    """
+    Reusable Check-for-Updates + One-Click Download & Install card used inside
+    both AboutDialog and MainWindow's About & Docs page.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("CardFrame")
+        self.check_worker: Optional[ReleaseCheckWorker] = None
+        self.download_worker: Optional[ReleaseDownloadWorker] = None
+        self._latest_info: Optional[Dict[str, Any]] = None
+        self._downloaded_path: Optional[str] = None
+        self._installer_launcher = _launch_installer_file
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 12, 16, 12)
+        layout.setSpacing(8)
+
+        hdr = QLabel("SOFTWARE UPDATES")
+        hdr.setObjectName("SectionHeader")
+        layout.addWidget(hdr)
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+
+        self.check_btn = QPushButton("Check for Updates")
+        self.check_btn.setMinimumHeight(34)
+        self.check_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.check_btn.clicked.connect(self.check_for_updates)
+        row.addWidget(self.check_btn)
+
+        self.install_btn = QPushButton("Download && Install Update")
+        self.install_btn.setObjectName("SuccessButton")
+        self.install_btn.setMinimumHeight(34)
+        self.install_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.install_btn.setVisible(False)
+        self.install_btn.clicked.connect(self.download_and_install)
+        row.addWidget(self.install_btn)
+
+        row.addStretch()
+        layout.addLayout(row)
+
+        self.status_lbl = QLabel(f"Installed version: v{APP_VERSION} (Click 'Check for Updates' to check GitHub Releases)")
+        self.status_lbl.setObjectName("HeaderSubtitle")
+        self.status_lbl.setWordWrap(True)
+        self.status_lbl.setOpenExternalLinks(True)
+        layout.addWidget(self.status_lbl)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setVisible(False)
+        layout.addWidget(self.progress_bar)
+
+    def check_for_updates(self) -> None:
+        if self.check_worker and self.check_worker.isRunning():
+            return
+        self.check_btn.setEnabled(False)
+        self.install_btn.setVisible(False)
+        self.status_lbl.setText("Checking GitHub Releases for latest version...")
+        self.check_worker = ReleaseCheckWorker(APP_VERSION, RELEASES_API_URL, parent=self)
+        self.check_worker.finished.connect(self._on_check_finished)
+        self.check_worker.error.connect(self._on_check_error)
+        self.check_worker.start()
+
+    def _on_check_finished(self, info: Dict[str, Any]) -> None:
+        self.check_btn.setEnabled(True)
+        self._latest_info = info
+        latest = info.get("latest_tag") or f"v{APP_VERSION}"
+        html_url = info.get("html_url", "")
+        inst_url = info.get("installer_url", "")
+        inst_name = info.get("installer_name", "installer")
+        inst_size = int(info.get("installer_size", 0) or 0)
+
+        if info.get("update_available"):
+            size_txt = f" ({inst_size / (1024 * 1024):.1f} MB)" if inst_size > 0 else ""
+            link_part = f' — <a href="{html_url}">Release Notes</a>' if html_url else ""
+            if inst_url:
+                self.status_lbl.setText(
+                    f"<b>New update available: {latest}</b> (Installed: v{APP_VERSION}) · Asset: <code>{inst_name}</code>{size_txt}{link_part}"
+                )
+                self.install_btn.setText(f"Download && Install {latest}")
+                self.install_btn.setVisible(True)
+            else:
+                self.status_lbl.setText(
+                    f"<b>New update available: {latest}</b> (Installed: v{APP_VERSION}){link_part}"
+                )
+        else:
+            self.status_lbl.setText(f"You are running the latest version (v{APP_VERSION}).")
+            self.install_btn.setVisible(False)
+
+    def _on_check_error(self, err_msg: str) -> None:
+        self.check_btn.setEnabled(True)
+        self.status_lbl.setText(
+            f"Update check unavailable (offline or network unreachable): {err_msg}"
+        )
+
+    def download_and_install(self) -> None:
+        if not self._latest_info or not self._latest_info.get("installer_url"):
+            url = (self._latest_info or {}).get("html_url") or GITHUB_URL
+            QDesktopServices.openUrl(QUrl(url))
+            return
+        if self.download_worker and self.download_worker.isRunning():
+            return
+
+        url = self._latest_info["installer_url"]
+        fname = self._latest_info.get("installer_name") or "AlphaNumericPatternSeries_Setup.exe"
+        self.check_btn.setEnabled(False)
+        self.install_btn.setEnabled(False)
+        self.progress_bar.setVisible(True)
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.status_lbl.setText(f"Downloading {fname}...")
+
+        self.download_worker = ReleaseDownloadWorker(url, fname, parent=self)
+        self.download_worker.progress.connect(self._on_download_progress)
+        self.download_worker.finished.connect(self._on_download_finished)
+        self.download_worker.error.connect(self._on_download_error)
+        self.download_worker.start()
+
+    def _on_download_progress(self, downloaded: int, total: int) -> None:
+        if total > 0:
+            pct = min(100, int((downloaded * 100) // total))
+            self.progress_bar.setValue(pct)
+            self.status_lbl.setText(
+                f"Downloading update... {downloaded / (1024 * 1024):.1f} / {total / (1024 * 1024):.1f} MB ({pct}%)"
+            )
+        else:
+            self.progress_bar.setRange(0, 0)
+            self.status_lbl.setText(f"Downloading update... {downloaded / (1024 * 1024):.1f} MB")
+
+    def _on_download_finished(self, local_path: str) -> None:
+        self._downloaded_path = local_path
+        self.check_btn.setEnabled(True)
+        self.install_btn.setEnabled(True)
+        self.progress_bar.setVisible(False)
+        self.status_lbl.setText(f"Downloaded ready to install: <code>{os.path.basename(local_path)}</code>")
+
+        confirm = QMessageBox.question(
+            self,
+            "Install Update Now?",
+            f"The updated installer has been downloaded to:\n{local_path}\n\n"
+            "Do you want to launch the installer now? (The running app will close cleanly so setup can upgrade files.)",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if confirm == QMessageBox.StandardButton.Yes:
+            try:
+                self._installer_launcher(local_path)
+                from PySide6.QtWidgets import QApplication
+
+                app = QApplication.instance()
+                if app is not None:
+                    app.quit()
+            except Exception as exc:
+                QMessageBox.critical(
+                    self, "Installer Launch Failed", f"Could not start installer:\n{exc}"
+                )
+
+    def _on_download_error(self, err_msg: str) -> None:
+        self.check_btn.setEnabled(True)
+        self.install_btn.setEnabled(True)
+        self.progress_bar.setVisible(False)
+        self.status_lbl.setText(f"Download failed: {err_msg}")
+        QMessageBox.critical(self, "Update Download Failed", f"Could not download installer:\n{err_msg}")
+
+    def stop_workers(self) -> None:
+        if self.check_worker and self.check_worker.isRunning():
+            self.check_worker.wait(1000)
+        if self.download_worker and self.download_worker.isRunning():
+            self.download_worker.cancel()
+            self.download_worker.wait(1500)
+
+
 class AboutDialog(QDialog):
     """
     About dialog presenting App Details, Developer ("Chotu TPP"),
@@ -137,8 +326,9 @@ class AboutDialog(QDialog):
         super().__init__(parent)
         self.doc_dialog: DocumentationDialog | None = None
         self.setWindowTitle(f"About — {APP_NAME}")
-        self.resize(650, 560)
-        self.setMinimumWidth(560)
+        self.doc_dialog = None
+        self.resize(670, 660)
+        self.setMinimumWidth(580)
         self._init_ui()
 
     def _init_ui(self):
@@ -251,6 +441,10 @@ class AboutDialog(QDialog):
 
         layout.addWidget(doc_card)
 
+        # 5. Check for Updates & Installer Download Card
+        self.update_widget = ReleaseUpdateWidget(parent=self)
+        layout.addWidget(self.update_widget)
+
         # Bottom Close Button
         btn_row = QHBoxLayout()
         btn_row.addStretch()
@@ -263,6 +457,11 @@ class AboutDialog(QDialog):
     def showEvent(self, event):
         super().showEvent(event)
         apply_windows_titlebar_theme(self, detect_active_theme_mode(self))
+
+    def closeEvent(self, event):
+        if hasattr(self, "update_widget"):
+            self.update_widget.stop_workers()
+        super().closeEvent(event)
 
     def open_documentation(self, _link: str = ""):
         """

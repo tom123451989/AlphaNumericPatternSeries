@@ -92,7 +92,8 @@ The application generates alphanumeric sequences using Excel-style column progre
     - Deduplicates repeated Mantra strings into a shared `mantras` table (~60% space reduction).
     - Automatically archives older batches into compact, self-contained SQLite chunk files (`chunks/series_chunk_0001.sqlite3`, etc.) once configurable batch-count (default 25,000) or file-size (default 10 MB) limits are reached.
     - Switch seamlessly between **Active Database** and any **Archived Chunk** inside the Database Viewer, or load batches from any chunk directly back into the main table.
-  - **O(1) Virtual Batch Inspector**: Double-click any batch (of any unlimited size — Billions, Trillions, Quadrillions+) to inspect pages of 10,000 entries instantaneously, jump directly to any entry index with `BigIntSpinBox`, search, or stream exports to TXT/CSV with progress tracking.
+  - **O(1) Virtual Batch Inspector**: Double-click any batch (of any unlimited size — Billions, Trillions, Quadrillions+) to inspect pages of 10,000 entries instantaneously, jump directly to any entry index with `BigIntSpinBox`, search, or stream bounded `From #`–`To #` slices or full batches to TXT/CSV with progress tracking.
+  - **Live Hardware Telemetry & In-App Updater (v4.0)**: View live CPU, RAM, GPU, and HDD percentages/temperatures in the Top Header strip (`HardwareTelemetryPill`), peek any `#N` offset in `O(1)` time, pick saved Mantras from history, right-click table rows to copy values, and check/download/install updates directly inside the **About** view.
   - Search batches by ID, starting code, mantra text, or sequence; filter by starting code; sort by date, total entries, or starting code; delete batches safely with cascade confirmation.
 
 - **Export and Clipboard**:

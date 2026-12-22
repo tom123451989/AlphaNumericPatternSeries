@@ -230,6 +230,8 @@ class BatchExportWorker(QThread):
         batch: Dict[str, Any],
         file_path: str,
         fmt: str = "csv",
+        start_k: int = 1,
+        end_k: Optional[int] = None,
         parent=None,
     ):
         super().__init__(parent)
@@ -237,6 +239,8 @@ class BatchExportWorker(QThread):
         self.batch = batch
         self.file_path = file_path
         self.fmt = fmt
+        self.start_k = max(1, int(start_k))
+        self.end_k = int(end_k) if end_k is not None else None
         self._is_cancelled = False
 
     def cancel(self):
@@ -247,7 +251,10 @@ class BatchExportWorker(QThread):
 
         try:
             batch_id = self.batch["id"]
-            total = self.batch.get("requested_entries", 0)
+            batch_total = int(self.batch.get("requested_entries", 0))
+            k1 = max(1, min(self.start_k, max(1, batch_total)))
+            k2 = min(batch_total, self.end_k) if self.end_k is not None else batch_total
+            total = max(0, k2 - k1 + 1)
             written = 0
             report_step = max(2_000, min(50_000, total // 100 or 1))
             io_buf_bytes = 1024 * 1024
@@ -257,36 +264,36 @@ class BatchExportWorker(QThread):
                     writer = csv.writer(f)
                     writer.writerow(["Sequence", "Formatted Expression"])
                     rows_batch = []
-                    for k, seq, expr in self.db_manager.iter_batch_entries(batch_id):
+                    for k, seq, expr in self.db_manager.iter_batch_entries(batch_id, start_k=k1, end_k=k2):
                         if self._is_cancelled:
                             break
                         rows_batch.append((seq, expr))
-                        written = k
+                        written += 1
                         if len(rows_batch) >= 4096:
                             writer.writerows(rows_batch)
                             rows_batch.clear()
-                        if k % report_step == 0 or k == total:
-                            self.progress.emit(k, total)
+                        if written % report_step == 0 or k == k2:
+                            self.progress.emit(written, total)
                     if rows_batch and not self._is_cancelled:
                         writer.writerows(rows_batch)
             else:
                 with open(self.file_path, "w", encoding="utf-8", buffering=io_buf_bytes) as f:
                     f.write(
-                        f"Batch #{batch_id} - Starting Value: {self.batch.get('starting_code', '')}\n"
+                        f"Batch #{batch_id} - Starting Value: {self.batch.get('starting_code', '')} (Range {k1:,}..{k2:,})\n"
                     )
                     f.write("Sequence\tFormatted Expression\n")
                     f.write("=" * 100 + "\n")
                     lines_batch = []
-                    for k, seq, expr in self.db_manager.iter_batch_entries(batch_id):
+                    for k, seq, expr in self.db_manager.iter_batch_entries(batch_id, start_k=k1, end_k=k2):
                         if self._is_cancelled:
                             break
                         lines_batch.append(f"{seq}\t{expr}")
-                        written = k
+                        written += 1
                         if len(lines_batch) >= 4096:
                             f.write("\n".join(lines_batch) + "\n")
                             lines_batch.clear()
-                        if k % report_step == 0 or k == total:
-                            self.progress.emit(k, total)
+                        if written % report_step == 0 or k == k2:
+                            self.progress.emit(written, total)
                     if lines_batch and not self._is_cancelled:
                         f.write("\n".join(lines_batch) + "\n")
 
@@ -386,12 +393,12 @@ class SeriesExportWorker(QThread):
                         if self._is_cancelled:
                             break
                         rows_batch.append((seq, expr))
-                        written = entry_num
+                        written += 1
                         if len(rows_batch) >= 4096:
                             writer.writerows(rows_batch)
                             rows_batch.clear()
-                        if entry_num % step == 0 or entry_num == self.total:
-                            self.progress.emit(entry_num, self.total)
+                        if written % step == 0 or written == self.total:
+                            self.progress.emit(written, self.total)
                     if rows_batch and not self._is_cancelled:
                         writer.writerows(rows_batch)
             elif self.fmt == "jsonl":
@@ -403,12 +410,12 @@ class SeriesExportWorker(QThread):
                         chunk_lines.append(
                             dumps({"entry": entry_num, "sequence": seq, "expression": expr}, ensure_ascii=False)
                         )
-                        written = entry_num
+                        written += 1
                         if len(chunk_lines) >= 4096:
                             f.write("\n".join(chunk_lines) + "\n")
                             chunk_lines.clear()
-                        if entry_num % step == 0 or entry_num == self.total:
-                            self.progress.emit(entry_num, self.total)
+                        if written % step == 0 or written == self.total:
+                            self.progress.emit(written, self.total)
                     if chunk_lines and not self._is_cancelled:
                         f.write("\n".join(chunk_lines) + "\n")
             else:
@@ -416,19 +423,19 @@ class SeriesExportWorker(QThread):
                     f.write(f"AlphaNumeric Pattern Series - Starting Value: {self.start_val}\n")
                     if self.mantra:
                         f.write(f"Mantra or Doc Text: {self.mantra}\n")
-                    f.write(f"Total Generated Entries: {self.total:,}\n")
+                    f.write(f"Total Exported Entries: {self.total:,}\n")
                     f.write("Sequence\tFormatted Expression\n")
                     f.write("=" * 100 + "\n")
                     for entry_num, seq, expr in self.entries_iter:
                         if self._is_cancelled:
                             break
                         chunk_lines.append(f"{seq}\t{expr}")
-                        written = entry_num
+                        written += 1
                         if len(chunk_lines) >= 4096:
                             f.write("\n".join(chunk_lines) + "\n")
                             chunk_lines.clear()
-                        if entry_num % step == 0 or entry_num == self.total:
-                            self.progress.emit(entry_num, self.total)
+                        if written % step == 0 or written == self.total:
+                            self.progress.emit(written, self.total)
                     if chunk_lines and not self._is_cancelled:
                         f.write("\n".join(chunk_lines) + "\n")
 
@@ -529,6 +536,39 @@ class ReleaseCheckWorker(QThread):
                 parts.append(0)
         return tuple(parts)
 
+    @staticmethod
+    def select_platform_asset(assets: list, platform: Optional[str] = None) -> Tuple[str, str, int]:
+        """Select best matching installer (url, filename, size_bytes) from GitHub Release assets."""
+        import sys
+
+        plat = (platform or sys.platform).lower()
+        items = [a for a in (assets or []) if isinstance(a, dict) and a.get("browser_download_url")]
+        if not items:
+            return "", "", 0
+
+        if plat.startswith("win"):
+            prefs = ("setup.exe", ".exe", "win64.zip")
+        elif plat == "darwin":
+            prefs = (".dmg", "macos.zip", ".zip")
+        else:
+            prefs = (".deb", ".tar.gz", "ubuntu")
+
+        for pat in prefs:
+            for asset in items:
+                name_low = str(asset.get("name", "")).lower()
+                if name_low.endswith(pat) or pat in name_low:
+                    return (
+                        str(asset.get("browser_download_url", "")),
+                        str(asset.get("name", "")),
+                        int(asset.get("size", 0) or 0),
+                    )
+        first = items[0]
+        return (
+            str(first.get("browser_download_url", "")),
+            str(first.get("name", "")),
+            int(first.get("size", 0) or 0),
+        )
+
     def run(self):
         import json
         import urllib.request
@@ -536,7 +576,7 @@ class ReleaseCheckWorker(QThread):
         try:
             req = urllib.request.Request(
                 self.api_url,
-                headers={"User-Agent": "AlphaNumericPatternSeries/2.0", "Accept": "application/vnd.github+json"},
+                headers={"User-Agent": "AlphaNumericPatternSeries/4.0", "Accept": "application/vnd.github+json"},
             )
             with urllib.request.urlopen(req, timeout=8) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
@@ -544,6 +584,7 @@ class ReleaseCheckWorker(QThread):
             latest_tag = data.get("tag_name", "")
             latest_ver = self._parse_semver(latest_tag)
             current_ver = self._parse_semver(self.current_version)
+            inst_url, inst_name, inst_size = self.select_platform_asset(data.get("assets", []))
             self.finished.emit({
                 "latest_tag": latest_tag,
                 "current_version": self.current_version,
@@ -551,9 +592,129 @@ class ReleaseCheckWorker(QThread):
                 "html_url": data.get("html_url", ""),
                 "name": data.get("name", latest_tag),
                 "published_at": data.get("published_at", ""),
+                "installer_url": inst_url,
+                "installer_name": inst_name,
+                "installer_size": inst_size,
             })
         except Exception as exc:
             self.error.emit(str(exc))
+
+
+class ReleaseDownloadWorker(QThread):
+    """
+    Background worker that streams an installer asset from GitHub Releases into a local
+    updates directory with real-time progress and cancellation support.
+    """
+
+    progress = Signal(int, int)  # (downloaded_bytes, total_bytes)
+    finished = Signal(str)       # saved local installer path
+    error = Signal(str)
+
+    def __init__(self, download_url: str, filename: str = "installer.exe", parent=None):
+        super().__init__(parent)
+        self.download_url = download_url
+        self.filename = filename or "AlphaNumericPatternSeries_Setup.exe"
+        self._is_cancelled = False
+
+    def cancel(self):
+        self._is_cancelled = True
+
+    def run(self):
+        import os
+        import tempfile
+        import urllib.request
+
+        out_path = ""
+        try:
+            if not self.download_url.lower().startswith("https://"):
+                raise ValueError("Installer download URL must use HTTPS.")
+
+            safe_name = os.path.basename(self.filename) or "AlphaNumericPatternSeries_Setup.exe"
+            updates_dir = os.path.join(tempfile.gettempdir(), "AlphaNumericPatternSeries_Updates")
+            os.makedirs(updates_dir, exist_ok=True)
+            out_path = os.path.join(updates_dir, safe_name)
+
+            req = urllib.request.Request(
+                self.download_url,
+                headers={"User-Agent": "AlphaNumericPatternSeries/4.0"},
+            )
+            downloaded = 0
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                hdr_len = resp.headers.get("Content-Length")
+                total_bytes = int(hdr_len) if hdr_len and hdr_len.isdigit() else 0
+                first = resp.read(65_536)
+                if not first:
+                    raise ValueError("Downloaded installer file was empty (0 bytes).")
+                if safe_name.lower().endswith(".exe") and not first.startswith(b"MZ"):
+                    raise ValueError("Downloaded file is not a valid Windows executable.")
+
+                with open(out_path, "wb") as f:
+                    f.write(first)
+                    downloaded += len(first)
+                    self.progress.emit(downloaded, total_bytes)
+                    while not self._is_cancelled:
+                        chunk = resp.read(65_536)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        downloaded += len(chunk)
+                        self.progress.emit(downloaded, total_bytes)
+
+            if self._is_cancelled:
+                if out_path and os.path.isfile(out_path):
+                    os.remove(out_path)
+                return
+
+            self.finished.emit(out_path)
+        except Exception as exc:
+            try:
+                if out_path and os.path.isfile(out_path):
+                    os.remove(out_path)
+            except Exception:
+                pass
+            self.error.emit(str(exc))
+
+
+class HardwareMonitorWorker(QThread):
+    """
+    Lightweight asynchronous background poller sampling CPU, RAM, GPU, and Disk
+    telemetry off the GUI thread at a bounded interval.
+    """
+
+    sample_ready = Signal(object)  # HardwareSnapshot
+
+    def __init__(self, interval_ms: int = 2000, parent=None):
+        super().__init__(parent)
+        self.interval_ms = max(500, int(interval_ms))
+        self._stop_requested = False
+
+    def stop(self) -> None:
+        self._stop_requested = True
+
+    def run(self) -> None:
+        from core.hardware_monitor import HardwareMonitor
+
+        monitor = HardwareMonitor()
+        try:
+            # Initial sample (seeds baseline CPU delta cleanly)
+            snap = monitor.sample()
+            self.sample_ready.emit(snap)
+            self.msleep(220)
+            if not self._stop_requested:
+                snap = monitor.sample()
+                self.sample_ready.emit(snap)
+
+            step_ms = 100
+            elapsed = 0
+            while not self._stop_requested:
+                self.msleep(step_ms)
+                elapsed += step_ms
+                if elapsed >= self.interval_ms and not self._stop_requested:
+                    elapsed = 0
+                    snap = monitor.sample()
+                    self.sample_ready.emit(snap)
+        finally:
+            monitor.close()
 
 
 class CloudBackupWorker(QThread):

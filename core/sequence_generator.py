@@ -382,3 +382,26 @@ def generate_chunk_worker(args: Tuple[str, int, int, int]) -> List[str]:
         append(f"{prefix}{buf.decode('ascii')}")
     return chunk
 
+
+def lookup_code_at_offset(
+    start_value: str,
+    entry_index: int,
+    template: Optional[str] = None,
+) -> Tuple[str, str, str]:
+    """
+    Compute (sequence_code, source_code, formatted_expression) at any arbitrary-precision
+    1-based `entry_index` (>= 1, including Trillions or 1.0e+121+) in O(1) time.
+    """
+    from core.expression_formatter import format_expression
+
+    idx = int(entry_index)
+    if idx < 1:
+        raise ValueError("Entry index must be at least 1.")
+    prefix, suffix = split_start_code(start_value)
+    start_num = letters_to_number(suffix)
+    source_code = f"{prefix}{number_to_letters(start_num + idx - 1)}"
+    seq_code = f"{prefix}{number_to_letters(start_num + idx)}"
+    expr = format_expression(source_code, template=template)
+    return seq_code, source_code, expr
+
+

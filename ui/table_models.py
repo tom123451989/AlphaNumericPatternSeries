@@ -270,6 +270,46 @@ class SpreadsheetTableModel(QAbstractTableModel):
             expr = format_expression(self.codes[i], template=self._template)
             yield (i + 1, seq, expr)
 
+    def iter_entries_slice(self, start_k: int, end_k: int) -> Generator[Tuple[int, str, str], None, None]:
+        """
+        Yield (entry_number, sequence_code, formatted_expression) for an arbitrary inclusive range
+        [start_k .. end_k] using O(1) seek + in-place bytearray odometer iteration.
+        """
+        from core.sequence_generator import (
+            VirtualCodesSequence,
+            _odometer_next,
+            letters_to_number,
+            number_to_letters,
+            split_start_code,
+        )
+
+        if self._total_entries <= 0:
+            return
+        k1 = max(1, int(start_k))
+        k2 = min(self._total_entries, int(end_k))
+        if k1 > k2:
+            return
+
+        if isinstance(self.codes, VirtualCodesSequence):
+            prefix = self.codes.prefix
+            start_num = self.codes.start_num
+            suffix = self.codes.suffix
+        else:
+            start_code = self.codes[0] if self.codes else ""
+            prefix, suffix = split_start_code(start_code)
+            start_num = letters_to_number(suffix)
+
+        prev_letters = number_to_letters(start_num + k1 - 1) if k1 > 1 else suffix
+        buf = bytearray(prev_letters, "ascii")
+        prev_code = f"{prefix}{prev_letters}"
+        tmpl = self._template
+        for idx in range(k1, k2 + 1):
+            _odometer_next(buf)
+            curr_code = f"{prefix}{buf.decode('ascii')}"
+            expr = format_expression(prev_code, template=tmpl)
+            yield (idx, curr_code, expr)
+            prev_code = curr_code
+
     def iter_displayed_entries(self) -> Generator[Tuple[int, str, str], None, None]:
         """
         Yields (entry_number, sequence_code, formatted_expression) for displayed latest entries in descending order.

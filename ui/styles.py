@@ -821,6 +821,18 @@ QFrame#SparklineCard {{
     border: 1px solid {p['border_subtle']};
     border-radius: 8px;
 }}
+
+/* v4.0 Hardware Telemetry Strip & Capsule Pill */
+QFrame#HardwareTelemetryStrip {{
+    background-color: {p['bg_chrome']};
+    border-bottom: 1px solid {p['border_subtle']};
+}}
+
+QFrame#HardwareTelemetryPill {{
+    background-color: {p['bg_surface']};
+    border: 1px solid {p['border_control']};
+    border-radius: 13px;
+}}
 """
 
 

@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QMenu,
     QMessageBox,
     QProgressDialog,
     QPushButton,
@@ -30,7 +31,7 @@ from PySide6.QtWidgets import (
 
 from core.sequence_generator import format_scale_label
 from database.database_manager import DatabaseManager
-from ui.fluent_widgets import BigIntSpinBox
+from ui.fluent_widgets import BigIntSpinBox, RangeExportDialog
 from ui.styles import apply_windows_titlebar_theme, detect_active_theme_mode
 from ui.table_models import DatabaseEntriesTableModel
 from ui.workers import BatchExportWorker, DatabaseLoadWorker
@@ -174,6 +175,8 @@ class BatchDetailWindow(QDialog):
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.table_view.setColumnWidth(0, 170)
+        self.table_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table_view.customContextMenuRequested.connect(self._on_table_context_menu)
 
         main_layout.addWidget(self.table_view, stretch=1)
 
@@ -219,6 +222,10 @@ class BatchDetailWindow(QDialog):
         self.export_csv_btn = QPushButton("Export CSV")
         self.export_csv_btn.clicked.connect(self._export_csv)
         bottom_row.addWidget(self.export_csv_btn)
+
+        self.export_range_btn = QPushButton("Export Range...")
+        self.export_range_btn.clicked.connect(self._export_range)
+        bottom_row.addWidget(self.export_range_btn)
 
         bottom_row.addStretch()
 
@@ -356,19 +363,45 @@ class BatchDetailWindow(QDialog):
             self, "Copied", f"Copied {count:,} row(s) to clipboard (tab-separated)."
         )
 
-    def _start_streaming_export(self, fmt: str):
+    def _on_table_context_menu(self, pos) -> None:
+        idx = self.table_view.indexAt(pos)
+        if not idx.isValid():
+            return
+        seq, expr = self.table_model.get_row_values(idx.row())
+        menu = QMenu(self)
+        act_seq = menu.addAction(f"Copy Sequence ({seq[:24]})")
+        act_expr = menu.addAction("Copy Formatted Expression")
+        act_row = menu.addAction("Copy Full Row (TSV)")
+        chosen = menu.exec(self.table_view.viewport().mapToGlobal(pos))
+        if chosen == act_seq:
+            QGuiApplication.clipboard().setText(seq)
+        elif chosen == act_expr:
+            QGuiApplication.clipboard().setText(expr)
+        elif chosen == act_row:
+            QGuiApplication.clipboard().setText(f"{seq}\t{expr}")
+
+    def _start_streaming_export(
+        self,
+        fmt: str,
+        start_k: int = 1,
+        end_k: Optional[int] = None,
+    ):
         if self.total_entries == 0:
             QMessageBox.information(self, "Empty", "No entries to export.")
             return
 
-        if self.total_entries > 500_000:
-            est_gb_int = max(0, (self.total_entries * 80) // (1024 ** 3))
+        k1 = max(1, int(start_k))
+        k2 = min(self.total_entries, int(end_k)) if end_k is not None else self.total_entries
+        slice_count = max(0, k2 - k1 + 1)
+
+        if slice_count > 500_000:
+            est_gb_int = max(0, (slice_count * 80) // (1024 ** 3))
             est_str = f"~{format_scale_label(est_gb_int)} GB" if est_gb_int >= 1 else "~0.05 GB"
             confirm = QMessageBox.warning(
                 self,
                 "Large Batch Export Warning",
-                f"Batch #{self.batch['id']} contains {format_scale_label(self.total_entries)} entries.\n"
-                f"Exporting the entire batch will generate {est_str} on disk and may take considerable time.\n\n"
+                f"Export selection contains {format_scale_label(slice_count)} entries.\n"
+                f"Exporting will generate {est_str} on disk and may take considerable time.\n\n"
                 "Do you want to proceed with exporting?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
@@ -386,14 +419,14 @@ class BatchDetailWindow(QDialog):
             return
 
         self.export_progress = QProgressDialog(
-            f"Exporting {format_scale_label(self.total_entries)} entries...", "Cancel", 0, 1000, self
+            f"Exporting {format_scale_label(slice_count)} entries...", "Cancel", 0, 1000, self
         )
         self.export_progress.setWindowModality(Qt.WindowModality.WindowModal)
         self.export_progress.setMinimumDuration(0)
         self.export_progress.setValue(0)
 
         self.export_worker = BatchExportWorker(
-            self.db_manager, self.batch, file_path, fmt=fmt, parent=self
+            self.db_manager, self.batch, file_path, fmt=fmt, start_k=k1, end_k=k2, parent=self
         )
         self.export_progress.canceled.connect(self.export_worker.cancel)
         self.export_worker.progress.connect(self._on_export_progress)
@@ -432,6 +465,18 @@ class BatchDetailWindow(QDialog):
 
     def _export_csv(self):
         self._start_streaming_export("csv")
+
+    def _export_range(self):
+        if self.total_entries == 0:
+            QMessageBox.information(self, "Empty", "No entries to export.")
+            return
+        dlg = RangeExportDialog(self.total_entries, formats=("txt", "csv"), parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._start_streaming_export(
+                dlg.selected_format,
+                start_k=dlg.selected_start,
+                end_k=dlg.selected_end,
+            )
 
     def closeEvent(self, event):
         if self.load_worker and self.load_worker.isRunning():

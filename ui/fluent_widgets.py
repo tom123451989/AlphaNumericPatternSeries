@@ -12,7 +12,7 @@ Provides:
 
 from typing import Callable, Dict, List, Optional, Tuple
 from PySide6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -304,14 +304,33 @@ class TopHeaderBar(QFrame):
         layout.setContentsMargins(16, 8, 16, 8)
         layout.setSpacing(10)
 
-        # App Mark Pill
+        # App Mark Icon (uses crisp v4.0 Fluent app_icon.png badge with A1 fallback)
         self.logo_badge = QLabel("A1")
-        self.logo_badge.setFixedSize(32, 32)
+        self.logo_badge.setFixedSize(34, 34)
         self.logo_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.logo_badge.setStyleSheet(
-            "background-color: #0078D4; color: #FFFFFF; font-family: 'Cascadia Mono', monospace;"
-            "font-weight: 700; font-size: 13px; border-radius: 8px;"
-        )
+        try:
+            from ui.about_dialog import resolve_asset_file
+
+            ico_png = resolve_asset_file("app_icon.png")
+            if ico_png:
+                pm = QPixmap(ico_png)
+                if not pm.isNull():
+                    self.logo_badge.setPixmap(
+                        pm.scaled(
+                            34,
+                            34,
+                            Qt.AspectRatioMode.KeepAspectRatio,
+                            Qt.TransformationMode.SmoothTransformation,
+                        )
+                    )
+                    self.logo_badge.setText("")
+        except Exception:
+            pass
+        if self.logo_badge.pixmap() is None or self.logo_badge.pixmap().isNull():
+            self.logo_badge.setStyleSheet(
+                "background-color: #155EEF; color: #FFFFFF; font-family: 'Cascadia Mono', monospace;"
+                "font-weight: 700; font-size: 13px; border-radius: 8px;"
+            )
         layout.addWidget(self.logo_badge)
 
         # Title + Active Breadcrumb
@@ -389,11 +408,14 @@ class TopHeaderBar(QFrame):
     def apply_theme(self, theme_mode: str, sound_enabled: bool, accent_key: str = DEFAULT_ACCENT) -> None:
         palette = get_palette(theme_mode, accent_key)
         is_dark = palette["mode"] == "dark"
-        self.logo_badge.setStyleSheet(
-            f"background-color: {palette['accent_solid']}; color: #FFFFFF; "
-            "font-family: 'Cascadia Mono', monospace; font-weight: 700; "
-            "font-size: 13px; border-radius: 8px;"
-        )
+        if self.logo_badge.pixmap() is None or self.logo_badge.pixmap().isNull():
+            self.logo_badge.setStyleSheet(
+                f"background-color: {palette['accent_solid']}; color: #FFFFFF; "
+                "font-family: 'Cascadia Mono', monospace; font-weight: 700; "
+                "font-size: 13px; border-radius: 8px;"
+            )
+        else:
+            self.logo_badge.setStyleSheet("background-color: transparent;")
         self.cmd_palette_btn.setIcon(
             render_svg_icon("command", color=palette["accent_primary"], size=14)
         )
@@ -953,3 +975,295 @@ class BigIntSpinBox(QWidget):
     def setFocus(self) -> None:
         self.line_edit.setFocus()
         self.line_edit.selectAll()
+
+
+class HardwareTelemetryPill(QFrame):
+    """
+    Compact Windows 11 rounded capsule pill displaying live hardware utilization
+    and temperatures (CPU, RAM, GPU, HDD) updated asynchronously off the GUI thread.
+    """
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setObjectName("HardwareTelemetryPill")
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(14, 4, 14, 4)
+        layout.setSpacing(6)
+
+        self.dot_lbl = QLabel("●")
+        self.dot_lbl.setObjectName("TelemetryDot")
+        self.dot_lbl.setFixedWidth(12)
+        layout.addWidget(self.dot_lbl)
+
+        self.text_lbl = QLabel("CPU --% --°C  •  RAM --% --°C  •  GPU --% --°C  •  HDD --% --°C")
+        self.text_lbl.setObjectName("TelemetryPillText")
+        layout.addWidget(self.text_lbl)
+        self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+
+    def update_snapshot(self, snapshot) -> None:
+        self.text_lbl.setText(snapshot.format_pill_text())
+        self.setToolTip(snapshot.format_tooltip())
+        self.adjustSize()
+
+    def apply_theme(self, theme_mode: str, accent_key: str = DEFAULT_ACCENT) -> None:
+        p = get_palette(theme_mode, accent_key)
+        self.dot_lbl.setStyleSheet(
+            f"background-color: transparent; color: {p['status_success']}; font-size: 9px;"
+        )
+        self.text_lbl.setStyleSheet(
+            f"background-color: transparent; color: {p['text_secondary']}; "
+            "font-size: 12px; font-weight: 600;"
+        )
+
+
+class RangeExportDialog(QDialog):
+    """
+    Compact dialog for exporting a bounded slice [From Entry # .. To Entry #]
+    from a massive (Billion, Trillion, 1.0e+121+) series in seconds.
+    """
+
+    def __init__(
+        self,
+        total_entries: int,
+        formats: Tuple[str, ...] = ("txt", "csv", "jsonl"),
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        from core.sequence_generator import format_scale_label
+
+        self.total_entries = max(1, int(total_entries))
+        self.setWindowTitle("Export Range Slice")
+        self.setMinimumWidth(460)
+        self.selected_start: int = 1
+        self.selected_end: int = min(self.total_entries, 100_000)
+        self.selected_format: str = formats[0]
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 18, 18, 18)
+        layout.setSpacing(12)
+
+        info_lbl = QLabel(
+            f"Select any range between <b>1</b> and <b>{format_scale_label(self.total_entries)}</b> entries "
+            "to stream directly to disk."
+        )
+        info_lbl.setWordWrap(True)
+        layout.addWidget(info_lbl)
+
+        range_row = QHBoxLayout()
+        range_row.setSpacing(10)
+
+        from_col = QVBoxLayout()
+        from_lbl = QLabel("From Entry #")
+        from_lbl.setObjectName("SectionHeader")
+        self.from_spin = BigIntSpinBox()
+        self.from_spin.setRange(1, self.total_entries)
+        self.from_spin.setValue(1)
+        from_col.addWidget(from_lbl)
+        from_col.addWidget(self.from_spin)
+        range_row.addLayout(from_col, stretch=1)
+
+        to_col = QVBoxLayout()
+        to_lbl = QLabel("To Entry #")
+        to_lbl.setObjectName("SectionHeader")
+        self.to_spin = BigIntSpinBox()
+        self.to_spin.setRange(1, self.total_entries)
+        self.to_spin.setValue(self.selected_end)
+        to_col.addWidget(to_lbl)
+        to_col.addWidget(self.to_spin)
+        range_row.addLayout(to_col, stretch=1)
+
+        layout.addLayout(range_row)
+
+        presets_row = QHBoxLayout()
+        presets_row.setSpacing(6)
+        for p_lbl, s_fn, e_fn in (
+            ("First 10K", lambda: 1, lambda: min(self.total_entries, 10_000)),
+            ("First 100K", lambda: 1, lambda: min(self.total_entries, 100_000)),
+            ("Latest 10K", lambda: max(1, self.total_entries - 9_999), lambda: self.total_entries),
+            ("Latest 100K", lambda: max(1, self.total_entries - 99_999), lambda: self.total_entries),
+        ):
+            chip = QPushButton(p_lbl)
+            chip.setObjectName("PresetChipBtn")
+            chip.setCursor(Qt.CursorShape.PointingHandCursor)
+
+            def _apply(_chk=False, sf=s_fn, ef=e_fn):
+                self.from_spin.setValue(sf())
+                self.to_spin.setValue(ef())
+
+            chip.clicked.connect(_apply)
+            presets_row.addWidget(chip)
+        presets_row.addStretch()
+        layout.addLayout(presets_row)
+
+        fmt_row = QHBoxLayout()
+        fmt_row.setSpacing(8)
+        fmt_lbl = QLabel("Output Format:")
+        fmt_lbl.setObjectName("SectionHeader")
+        fmt_row.addWidget(fmt_lbl)
+        self.fmt_combo = QComboBox()
+        for f_code in formats:
+            self.fmt_combo.addItem(f_code.upper(), f_code)
+        fmt_row.addWidget(self.fmt_combo)
+        fmt_row.addStretch()
+        layout.addLayout(fmt_row)
+
+        self.summary_lbl = QLabel("")
+        self.summary_lbl.setObjectName("HeaderSubtitle")
+        layout.addWidget(self.summary_lbl)
+
+        self.from_spin.valueChanged.connect(lambda _v: self._refresh_summary())
+        self.to_spin.valueChanged.connect(lambda _v: self._refresh_summary())
+        self._refresh_summary()
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.clicked.connect(self.reject)
+        btn_row.addWidget(cancel_btn)
+        export_btn = QPushButton("Export Range...")
+        export_btn.setObjectName("PrimaryButton")
+        export_btn.clicked.connect(self._on_accept)
+        btn_row.addWidget(export_btn)
+        layout.addLayout(btn_row)
+
+    def _refresh_summary(self) -> None:
+        from core.sequence_generator import format_scale_label
+
+        k1 = self.from_spin.value()
+        k2 = self.to_spin.value()
+        if k1 > k2:
+            self.summary_lbl.setText("⚠ 'From Entry #' must be <= 'To Entry #'.")
+        else:
+            cnt = k2 - k1 + 1
+            self.summary_lbl.setText(f"Rows to export: {format_scale_label(cnt)}")
+
+    def _on_accept(self) -> None:
+        k1 = self.from_spin._commit_from_text()
+        k2 = self.to_spin._commit_from_text()
+        if k1 > k2:
+            from PySide6.QtWidgets import QMessageBox
+
+            QMessageBox.warning(self, "Invalid Range", "'From Entry #' cannot exceed 'To Entry #'.")
+            return
+        self.selected_start = k1
+        self.selected_end = k2
+        self.selected_format = str(self.fmt_combo.currentData() or "txt")
+        self.accept()
+
+
+class OffsetCalculatorDialog(QDialog):
+    """
+    Instant O(1) Offset / N-th Code Lookup Calculator for arbitrary-precision positions
+    (e.g., compute exact sequence & expression at entry #1T or #1.0e+121 without generating a batch).
+    """
+
+    def __init__(
+        self,
+        start_value: str,
+        template: Optional[str] = None,
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self.setWindowTitle("O(1) Offset & Entry #N Calculator")
+        self.setMinimumWidth(540)
+        self._template = template
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 18, 18, 18)
+        layout.setSpacing(12)
+
+        top_row = QHBoxLayout()
+        top_row.setSpacing(10)
+
+        s_col = QVBoxLayout()
+        s_lbl = QLabel("Starting Value")
+        s_lbl.setObjectName("SectionHeader")
+        self.start_edit = QLineEdit(start_value or "A1JAVRIP")
+        self.start_edit.setObjectName("CodeInput")
+        s_col.addWidget(s_lbl)
+        s_col.addWidget(self.start_edit)
+        top_row.addLayout(s_col, stretch=1)
+
+        i_col = QVBoxLayout()
+        i_lbl = QLabel("Target Entry # (Supports 1T, 1Q, 1.0e+121)")
+        i_lbl.setObjectName("SectionHeader")
+        self.index_spin = BigIntSpinBox()
+        self.index_spin.setRange(1, None)
+        self.index_spin.setValue(1_000_000_000_000)
+        i_col.addWidget(i_lbl)
+        i_col.addWidget(self.index_spin)
+        top_row.addLayout(i_col, stretch=1)
+        layout.addLayout(top_row)
+
+        out_card = QFrame()
+        out_card.setObjectName("PreviewCard")
+        out_layout = QVBoxLayout(out_card)
+        out_layout.setContentsMargins(14, 12, 14, 12)
+        out_layout.setSpacing(6)
+
+        self.seq_result_lbl = QLabel("")
+        self.seq_result_lbl.setObjectName("PreviewLabel")
+        self.seq_result_lbl.setWordWrap(True)
+        self.seq_result_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        out_layout.addWidget(self.seq_result_lbl)
+
+        self.expr_result_lbl = QLabel("")
+        self.expr_result_lbl.setObjectName("HeaderSubtitle")
+        self.expr_result_lbl.setWordWrap(True)
+        self.expr_result_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        out_layout.addWidget(self.expr_result_lbl)
+        layout.addWidget(out_card)
+
+        self.start_edit.textChanged.connect(lambda _t: self.recompute())
+        self.index_spin.valueChanged.connect(lambda _v: self.recompute())
+        self.recompute()
+
+        btn_row = QHBoxLayout()
+        copy_seq_btn = QPushButton("Copy Sequence")
+        copy_seq_btn.clicked.connect(self._copy_sequence)
+        btn_row.addWidget(copy_seq_btn)
+
+        copy_expr_btn = QPushButton("Copy Expression")
+        copy_expr_btn.clicked.connect(self._copy_expression)
+        btn_row.addWidget(copy_expr_btn)
+
+        btn_row.addStretch()
+        close_btn = QPushButton("Close")
+        close_btn.setObjectName("PrimaryButton")
+        close_btn.clicked.connect(self.accept)
+        btn_row.addWidget(close_btn)
+        layout.addLayout(btn_row)
+
+        self._last_seq = ""
+        self._last_expr = ""
+        self.recompute()
+
+    def recompute(self) -> None:
+        from core.sequence_generator import format_scale_label, lookup_code_at_offset
+
+        try:
+            idx = self.index_spin.value()
+            seq, src, expr = lookup_code_at_offset(
+                self.start_edit.text().strip(), idx, template=self._template
+            )
+            self._last_seq = seq
+            self._last_expr = expr
+            self.seq_result_lbl.setText(f"Entry #{format_scale_label(idx)}  →  Sequence: {seq}")
+            self.expr_result_lbl.setText(f"Source: {src}  |  Expression: {expr}")
+        except Exception as exc:
+            self._last_seq = ""
+            self._last_expr = ""
+            self.seq_result_lbl.setText(f"Invalid input: {exc}")
+            self.expr_result_lbl.setText("")
+
+    def _copy_sequence(self) -> None:
+        from PySide6.QtGui import QGuiApplication
+
+        if self._last_seq:
+            QGuiApplication.clipboard().setText(self._last_seq)
+
+    def _copy_expression(self) -> None:
+        from PySide6.QtGui import QGuiApplication
+
+        if self._last_expr:
+            QGuiApplication.clipboard().setText(self._last_expr)

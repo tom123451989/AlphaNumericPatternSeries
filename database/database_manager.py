@@ -335,6 +335,43 @@ class DatabaseManager:
         row = cursor.fetchone()
         return int(row[0]) if row else None
 
+    def save_mantra_preset(self, mantra_text: str) -> None:
+        """Persist a reusable mantra entry into the deduplicated mantras catalog."""
+        cleaned = (mantra_text or "").strip()
+        if not cleaned:
+            return
+        with self.connection_scope() as conn:
+            cur = conn.cursor()
+            cur.execute("INSERT OR IGNORE INTO mantras (text) VALUES (?)", (cleaned,))
+            conn.commit()
+
+    def get_saved_mantras(self, limit: int = 50) -> List[str]:
+        """Return distinct saved Mantra / Doc Text values ordered by most recent usage."""
+        lim = max(1, int(limit))
+        with self.connection_scope() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                """
+                SELECT txt FROM (
+                    SELECT m.text AS txt, COALESCE(MAX(b.id), m.id) AS sort_key
+                    FROM mantras m
+                    LEFT JOIN generation_batches b ON b.mantra_id = m.id
+                    WHERE TRIM(m.text) != ''
+                    GROUP BY m.text
+                    UNION
+                    SELECT b.mantra_text AS txt, MAX(b.id) AS sort_key
+                    FROM generation_batches b
+                    WHERE TRIM(COALESCE(b.mantra_text, '')) != ''
+                    GROUP BY b.mantra_text
+                )
+                GROUP BY txt
+                ORDER BY MAX(sort_key) DESC
+                LIMIT ?
+                """,
+                (lim,),
+            )
+            return [str(r[0]) for r in cur.fetchall() if r[0]]
+
     def save_batch(
         self,
         starting_code: str,
