@@ -28,6 +28,8 @@ jobs:
           pip install -r requirements.txt pyinstaller pytest
 
       - name: Run automated tests
+        env:
+          QT_QPA_PLATFORM: offscreen
         run: pytest -v
 
       - name: Build standalone Windows EXE with PyInstaller
@@ -111,7 +113,9 @@ jobs:
       - name: Package Ubuntu .deb installer & portable .tar.gz
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          if [ -z "$VERSION" ] || [ "$VERSION" = "main" ]; then VERSION="1.0.0"; fi
+          if [ -z "$VERSION" ] || [ "$VERSION" = "main" ]; then
+            VERSION="$(python3 -c 'from core.version import APP_VERSION; print(APP_VERSION)')"
+          fi
           PKG_NAME="alphanumeric-pattern-series"
           DEB_DIR="deb_pkg"
 
@@ -186,7 +190,7 @@ jobs:
 
   build-macos:
     name: Build macOS Installer (.dmg & .zip)
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -202,6 +206,8 @@ jobs:
           pip install -r requirements.txt pyinstaller pytest
 
       - name: Run automated tests
+        env:
+          QT_QPA_PLATFORM: offscreen
         run: pytest -v
 
       - name: Generate macOS .icns icon from PNG

@@ -362,6 +362,10 @@ class HardwareMonitor:
             gpu_pct = int(float(pct_s)) if pct_s.replace(".", "", 1).isdigit() else None
             gpu_tmp = int(float(tmp_s)) if tmp_s.replace(".", "", 1).isdigit() else None
             return gpu_pct, gpu_tmp
+        except (FileNotFoundError, OSError, subprocess.CalledProcessError, IndexError):
+            # Disable repeated probing when CLI is absent, mocked, or returns no GPU
+            self._nvidia_smi = None
+            return None, None
         except Exception:
             return None, None
 

@@ -679,12 +679,25 @@ def test_save_completion_sound_and_toggle(qapp, tmp_path, monkeypatch):
             lambda path, flags: played_calls.append((path, flags)),
         )
     else:
+        import os
+        import shutil
+
+        audio_players = {"afplay", "paplay", "aplay", "pw-play"}
+        real_which = shutil.which
+        real_popen = subprocess.Popen
+
+        def _fake_popen(cmd, **kwargs):
+            if cmd and os.path.basename(str(cmd[0])) in audio_players:
+                played_calls.append((cmd[-1], 0))
+                return None
+            return real_popen(cmd, **kwargs)
+
+        monkeypatch.setattr(subprocess, "Popen", _fake_popen)
         monkeypatch.setattr(
-            subprocess,
-            "Popen",
-            lambda cmd, **kwargs: played_calls.append((cmd[-1], 0)),
+            shutil,
+            "which",
+            lambda name: name if name in audio_players else real_which(name),
         )
-        monkeypatch.setattr("shutil.which", lambda name: name)
         monkeypatch.setattr("PySide6.QtWidgets.QApplication.beep", lambda: played_calls.append(("beep", 0)))
 
     db_path = str(tmp_path / "sound_test.sqlite3")
