@@ -273,6 +273,19 @@ jobs:
           path: release_assets
           merge-multiple: true
 
+      - name: Flatten and verify all platform release assets
+        run: |
+          mkdir -p final_assets
+          find release_assets -type f -exec cp -f {} final_assets/ \;
+          ls -lh final_assets/
+          test -f final_assets/AlphaNumericPatternSeries_Setup.exe
+          test -f final_assets/AlphaNumericPatternSeries_Portable_Win64.zip
+          test -f final_assets/AlphaNumericPatternSeries.exe
+          ls final_assets/AlphaNumericPatternSeries_*_Ubuntu_amd64.deb
+          test -f final_assets/AlphaNumericPatternSeries_Portable_Ubuntu_x64.tar.gz
+          test -f final_assets/AlphaNumericPatternSeries_macOS_Installer.dmg
+          test -f final_assets/AlphaNumericPatternSeries_Portable_macOS.zip
+
       - name: Create GitHub Release with Installers
         uses: softprops/action-gh-release@v2
         with:
@@ -286,4 +299,4 @@ jobs:
             - **Windows:** `AlphaNumericPatternSeries_Setup.exe` (Native Setup Installer) or `AlphaNumericPatternSeries_Portable_Win64.zip`
             - **Ubuntu / Debian Linux:** `AlphaNumericPatternSeries_*_Ubuntu_amd64.deb` (`sudo apt install ./AlphaNumericPatternSeries_*_Ubuntu_amd64.deb`) or `AlphaNumericPatternSeries_Portable_Ubuntu_x64.tar.gz`
             - **macOS:** `AlphaNumericPatternSeries_macOS_Installer.dmg` (Drag to Applications) or `AlphaNumericPatternSeries_Portable_macOS.zip`
-          files: release_assets/*
+          files: final_assets/*
