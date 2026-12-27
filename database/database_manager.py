@@ -854,12 +854,17 @@ class DatabaseManager:
         first_sequence: str,
         last_sequence: str,
         mantra_text: str = "",
+        progression_mode: str = "alpha_bijective",
+        stride: int = 1,
     ) -> Optional[int]:
         """
         Check if an identical batch has already been saved to prevent accidental duplicate saves.
+        Includes progression_mode and stride so count=1 batches in different modes stay distinct.
         Returns the batch ID if found, otherwise None.
         """
         encoded_count = _encode_db_count(requested_entries)
+        norm_mode = (progression_mode or "alpha_bijective").strip() or "alpha_bijective"
+        norm_stride = max(1, int(stride or 1))
         with self.connection_scope() as conn:
             cursor = conn.cursor()
             if mantra_text:
@@ -871,9 +876,20 @@ class DatabaseManager:
                     WHERE b.starting_code = ? AND b.requested_entries = ?
                       AND b.first_sequence = ? AND b.last_sequence = ?
                       AND (b.mantra_text = ? OR m.text = ?)
+                      AND COALESCE(b.progression_mode, 'alpha_bijective') = ?
+                      AND COALESCE(b.stride, 1) = ?
                     ORDER BY b.id DESC LIMIT 1
                     """,
-                    (starting_code, encoded_count, first_sequence, last_sequence, mantra_text, mantra_text),
+                    (
+                        starting_code,
+                        encoded_count,
+                        first_sequence,
+                        last_sequence,
+                        mantra_text,
+                        mantra_text,
+                        norm_mode,
+                        norm_stride,
+                    ),
                 )
             else:
                 cursor.execute(
@@ -883,9 +899,18 @@ class DatabaseManager:
                     WHERE b.starting_code = ? AND b.requested_entries = ?
                       AND b.first_sequence = ? AND b.last_sequence = ?
                       AND COALESCE(b.mantra_text, '') = '' AND b.mantra_id IS NULL
+                      AND COALESCE(b.progression_mode, 'alpha_bijective') = ?
+                      AND COALESCE(b.stride, 1) = ?
                     ORDER BY b.id DESC LIMIT 1
                     """,
-                    (starting_code, encoded_count, first_sequence, last_sequence),
+                    (
+                        starting_code,
+                        encoded_count,
+                        first_sequence,
+                        last_sequence,
+                        norm_mode,
+                        norm_stride,
+                    ),
                 )
             row = cursor.fetchone()
             return row["id"] if row else None

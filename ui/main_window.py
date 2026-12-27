@@ -1520,6 +1520,13 @@ class MainWindow(QMainWindow):
     def _on_mantra_text_changed(self, text: str):
         self.db_manager.set_setting("mantra_text", text)
         self.mantra_status_lbl.setText("Auto-saved to DB")
+        self.table_model.set_format_context(
+            template=None if self.current_expression_template == DEFAULT_EXPRESSION_TEMPLATE else self.current_expression_template,
+            mantra=text.strip(),
+            stride=self.current_stride,
+            mode=self.current_progression_mode,
+        )
+        self._update_preview()
 
     def _manual_save_mantra(self):
         text = self.mantra_input.text()
@@ -1665,6 +1672,13 @@ class MainWindow(QMainWindow):
             self._tab_states = [self._default_tab_state(self.workspace_tab_bar.tabText(0) or "Workspace 1")]
             self._active_tab_idx = 0
 
+    def _set_workspace_tabs_locked(self, locked: bool) -> None:
+        """Disable tab switching/creation while a tab-bound generation or DB save worker runs."""
+        if hasattr(self, "workspace_tab_bar"):
+            self.workspace_tab_bar.setEnabled(not locked)
+        if hasattr(self, "add_tab_btn"):
+            self.add_tab_btn.setEnabled(not locked)
+
     def _capture_active_tab_state(self) -> None:
         self._ensure_tab_states()
         if 0 <= self._active_tab_idx < len(self._tab_states):
@@ -1678,6 +1692,7 @@ class MainWindow(QMainWindow):
             st["template"] = self.current_expression_template
             st["codes"] = self.table_model.codes
             st["saved_id"] = self.current_batch_saved_id
+            st["filter_text"] = self.table_filter_input.text() if hasattr(self, "table_filter_input") else ""
 
     def _restore_tab_state(self, st: Dict[str, Any]) -> None:
         self.start_input.blockSignals(True)
@@ -1708,6 +1723,22 @@ class MainWindow(QMainWindow):
         self.mantra_input.blockSignals(False)
 
         self.current_expression_template = st.get("template", DEFAULT_EXPRESSION_TEMPLATE)
+        if hasattr(self, "template_combo") and hasattr(self, "template_input"):
+            preset_idx = self.template_combo.findData(self.current_expression_template)
+            self.template_combo.blockSignals(True)
+            if preset_idx >= 0:
+                self.template_combo.setCurrentIndex(preset_idx)
+                self.template_input.setReadOnly(True)
+            else:
+                custom_idx = self.template_combo.findData("__custom__")
+                if custom_idx >= 0:
+                    self.template_combo.setCurrentIndex(custom_idx)
+                self.template_input.setReadOnly(False)
+            self.template_combo.blockSignals(False)
+            self.template_input.blockSignals(True)
+            self.template_input.setText(self.current_expression_template)
+            self.template_input.blockSignals(False)
+
         self.current_batch_saved_id = st.get("saved_id")
         codes = st.get("codes") or []
         self.table_model.set_format_context(
@@ -1717,7 +1748,44 @@ class MainWindow(QMainWindow):
             mode=self.current_progression_mode,
         )
         self.table_model.set_codes(codes)
+        filter_text = st.get("filter_text", "")
+        if hasattr(self, "table_filter_input"):
+            self.table_filter_input.blockSignals(True)
+            self.table_filter_input.setText(filter_text)
+            self.table_filter_input.blockSignals(False)
+            self.table_model.set_display_filter(filter_text)
         self._update_preview()
+
+        total_count = self.table_model.totalRowCount()
+        displayed_count = self.table_model.rowCount()
+        scale_disp = format_scale_label(total_count)
+        last_seq = self.table_model.get_last_sequence() or ""
+        start_code = self.table_model.get_starting_code() or ""
+        self.tile_entries.set_value(scale_disp if total_count > 0 else "0")
+        self.tile_latest.set_value(
+            (last_seq[:14] + "…" + last_seq[-10:]) if len(last_seq) > 28 else (last_seq or "None")
+        )
+        self.tile_latest.value_lbl.setToolTip(last_seq or "")
+        self.status_start.setText(f"Start: {start_code or 'None'}")
+        self.status_last.setText(f"Last: {last_seq or 'None'}")
+        if total_count == 0:
+            self.status_count.setText("Entries: 0")
+            self.results_badge.setText("0 entries")
+            self.header_bar.header_state_badge.setText("Ready")
+            self.status_saved.setText("Save Status: Not saved")
+        else:
+            if total_count > displayed_count:
+                self.status_count.setText(f"Total: {scale_disp} (Spreadsheet: latest {displayed_count} descending)")
+                self.results_badge.setText(f"Showing latest {displayed_count} of {scale_disp} (Descending)")
+            else:
+                self.status_count.setText(f"Entries: {total_count:,} (Descending)")
+                self.results_badge.setText(f"{total_count:,} entries (Descending)")
+            if self.current_batch_saved_id is not None:
+                self.status_saved.setText(f"Save Status: Saved (Batch #{self.current_batch_saved_id})")
+                self.header_bar.header_state_badge.setText(f"Saved #{self.current_batch_saved_id}")
+            else:
+                self.status_saved.setText("Save Status: Not saved")
+                self.header_bar.header_state_badge.setText(f"{scale_disp} Entries")
 
     def add_workspace_tab(self, start_value: str = "A1JAVRIP", title: Optional[str] = None) -> int:
         self._ensure_tab_states()
@@ -2001,6 +2069,7 @@ class MainWindow(QMainWindow):
 
         self.generate_btn.setEnabled(False)
         self.save_btn.setEnabled(False)
+        self._set_workspace_tabs_locked(True)
         self.results_badge.setText("Generating...")
         self.header_bar.header_state_badge.setText("Generating...")
         self.progress_bar.setVisible(True)
@@ -2030,6 +2099,7 @@ class MainWindow(QMainWindow):
             self.generation_worker.wait(1000)
             self.generate_btn.setEnabled(True)
             self.save_btn.setEnabled(True)
+            self._set_workspace_tabs_locked(False)
             cancelled = True
         if self.export_worker and self.export_worker.isRunning():
             self.export_worker.cancel()
@@ -2037,6 +2107,8 @@ class MainWindow(QMainWindow):
             self.export_txt_btn.setEnabled(True)
             self.export_csv_btn.setEnabled(True)
             self.export_jsonl_btn.setEnabled(True)
+            if hasattr(self, "export_range_btn"):
+                self.export_range_btn.setEnabled(True)
             cancelled = True
         if self.is_auto_running:
             self.stop_auto()
@@ -2060,6 +2132,7 @@ class MainWindow(QMainWindow):
     def _on_generation_finished(self, codes: List[str]):
         self.generate_btn.setEnabled(True)
         self.save_btn.setEnabled(True)
+        self._set_workspace_tabs_locked(False)
         self.progress_bar.setVisible(False)
         self.cancel_worker_btn.setVisible(False)
 
@@ -2115,7 +2188,9 @@ class MainWindow(QMainWindow):
             self.cancel_timed_shutdown(silent=True)
         self.generate_btn.setEnabled(True)
         self.save_btn.setEnabled(True)
+        self._set_workspace_tabs_locked(False)
         self.progress_bar.setVisible(False)
+        self.cancel_worker_btn.setVisible(False)
         self.results_badge.setText("Error")
         self.header_bar.header_state_badge.setText("Error")
         QMessageBox.critical(self, "Generation Failed", f"Could not generate series:\n{err_msg}")
@@ -2153,7 +2228,13 @@ class MainWindow(QMainWindow):
                 return
 
         existing_id = self.db_manager.find_matching_batch(
-            starting_code, total_count, first_sequence, last_sequence, mantra_text
+            starting_code,
+            total_count,
+            first_sequence,
+            last_sequence,
+            mantra_text,
+            progression_mode=self.current_progression_mode,
+            stride=self.current_stride,
         )
         if existing_id is not None and self.current_batch_saved_id is None:
             if silent_unattended:
@@ -2173,6 +2254,7 @@ class MainWindow(QMainWindow):
 
         self.save_btn.setEnabled(False)
         self.generate_btn.setEnabled(False)
+        self._set_workspace_tabs_locked(True)
         self.progress_bar.setVisible(True)
         self.progress_bar.setRange(0, 1000)
         self.progress_bar.setValue(0)
@@ -2204,6 +2286,7 @@ class MainWindow(QMainWindow):
     def _on_save_finished(self, batch_id: int):
         self.save_btn.setEnabled(True)
         self.generate_btn.setEnabled(True)
+        self._set_workspace_tabs_locked(False)
         self.progress_bar.setVisible(False)
 
         total_count = self.table_model.totalRowCount()
@@ -2266,6 +2349,7 @@ class MainWindow(QMainWindow):
             self.cancel_timed_shutdown(silent=True)
         self.save_btn.setEnabled(True)
         self.generate_btn.setEnabled(True)
+        self._set_workspace_tabs_locked(False)
         self.progress_bar.setVisible(False)
         self.results_badge.setText("Save failed")
         self.header_bar.header_state_badge.setText("Save failed")

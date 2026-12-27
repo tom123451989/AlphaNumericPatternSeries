@@ -250,9 +250,171 @@ class DatabaseLoadWorker(QThread):
                 self.error.emit(str(exc))
 
 
+def _compute_export_part_path(
+    file_path: str, part_idx: int, compress_gzip: bool, split_max_rows: int
+) -> str:
+    import os
+
+    is_gz = bool(compress_gzip) or file_path.lower().endswith(".gz")
+    if split_max_rows <= 0:
+        if is_gz and not file_path.lower().endswith(".gz"):
+            return f"{file_path}.gz"
+        return file_path
+    base = file_path[:-3] if file_path.lower().endswith(".gz") else file_path
+    stem, ext = os.path.splitext(base)
+    gz_sfx = ".gz" if is_gz else ""
+    return f"{stem}_part_{part_idx:04d}{ext}{gz_sfx}"
+
+
+def _open_export_stream(path: str, fmt: str, compress_gzip: bool):
+    import gzip
+
+    encoding = "utf-8-sig" if fmt == "csv" else "utf-8"
+    if compress_gzip or path.lower().endswith(".gz"):
+        return gzip.open(path, "wt", encoding=encoding, newline="" if fmt == "csv" else None)
+    return open(
+        path,
+        "w",
+        encoding=encoding,
+        newline="" if fmt == "csv" else None,
+        buffering=1024 * 1024,
+    )
+
+
+def _write_export_sha256_manifest(file_path: str, paths: List[str]) -> None:
+    import hashlib
+    import os
+
+    if not paths:
+        return
+    base = file_path[:-3] if file_path.lower().endswith(".gz") else file_path
+    manifest_path = f"{base}.sha256" if len(paths) > 1 else f"{paths[0]}.sha256"
+    with open(manifest_path, "w", encoding="utf-8") as mf:
+        for p in paths:
+            if not os.path.isfile(p):
+                continue
+            h = hashlib.sha256()
+            with open(p, "rb") as rf:
+                while True:
+                    blk = rf.read(65_536)
+                    if not blk:
+                        break
+                    h.update(blk)
+            mf.write(f"{h.hexdigest()}  {os.path.basename(p)}\n")
+
+
+def _stream_entries_export(
+    entries_iter: Iterable[Tuple[int, str, str]],
+    total: int,
+    file_path: str,
+    fmt: str,
+    txt_header_lines: List[str],
+    compress_gzip: bool = False,
+    split_max_rows: int = 0,
+    write_sha256: bool = False,
+    is_cancelled=None,
+    progress_cb=None,
+) -> Tuple[int, str, List[str], bool]:
+    """
+    Shared streaming exporter supporting TXT, CSV, and JSONL with optional gzip compression,
+    fixed-row multi-part splitting, and SHA-256 verification manifests.
+    """
+    import csv
+    import json
+
+    total = max(0, int(total))
+    use_gz = bool(compress_gzip) or file_path.lower().endswith(".gz")
+    max_rows = max(0, int(split_max_rows or 0))
+    step = max(2_000, min(50_000, (total // 100) or 1))
+    dumps = json.dumps
+
+    written = 0
+    part_idx = 1
+    part_rows = 0
+    part_paths: List[str] = []
+    was_cancelled = False
+
+    def _open_new_part():
+        nonlocal part_rows
+        p = _compute_export_part_path(file_path, part_idx, use_gz, max_rows)
+        part_paths.append(p)
+        part_rows = 0
+        fh = _open_export_stream(p, fmt, use_gz)
+        writer = None
+        if fmt == "csv":
+            writer = csv.writer(fh)
+            writer.writerow(["Sequence", "Formatted Expression"])
+        elif fmt == "txt":
+            for hdr_line in txt_header_lines:
+                fh.write(hdr_line + "\n")
+            fh.write("Sequence\tFormatted Expression\n")
+            fh.write("=" * 100 + "\n")
+        return fh, writer
+
+    fh, writer = _open_new_part()
+    buf_rows: List[Tuple[str, str]] = []
+    buf_lines: List[str] = []
+
+    def _flush_buffers():
+        if fmt == "csv" and buf_rows and writer is not None:
+            writer.writerows(buf_rows)
+            buf_rows.clear()
+        elif buf_lines:
+            fh.write("\n".join(buf_lines) + "\n")
+            buf_lines.clear()
+
+    try:
+        for entry_num, seq, expr in entries_iter:
+            if is_cancelled and is_cancelled():
+                was_cancelled = True
+                break
+            if fmt == "csv":
+                buf_rows.append((seq, expr))
+                if len(buf_rows) >= 4096:
+                    _flush_buffers()
+            elif fmt == "jsonl":
+                buf_lines.append(
+                    dumps({"entry": entry_num, "sequence": seq, "expression": expr}, ensure_ascii=False)
+                )
+                if len(buf_lines) >= 4096:
+                    _flush_buffers()
+            else:
+                buf_lines.append(f"{seq}\t{expr}")
+                if len(buf_lines) >= 4096:
+                    _flush_buffers()
+
+            written += 1
+            part_rows += 1
+            if progress_cb and (written % step == 0 or written == total):
+                progress_cb(written, total)
+
+            if max_rows > 0 and part_rows >= max_rows and written < total:
+                if is_cancelled and is_cancelled():
+                    was_cancelled = True
+                    break
+                _flush_buffers()
+                fh.close()
+                part_idx += 1
+                fh, writer = _open_new_part()
+
+        if not was_cancelled:
+            _flush_buffers()
+    finally:
+        try:
+            fh.close()
+        except Exception:
+            pass
+
+    if not was_cancelled and write_sha256:
+        _write_export_sha256_manifest(file_path, part_paths)
+
+    primary_path = part_paths[0] if part_paths else file_path
+    return written, primary_path, part_paths, was_cancelled
+
+
 class BatchExportWorker(QThread):
     """
-    Background worker for streaming large batch exports to CSV or TXT without blocking the GUI.
+    Background worker for streaming large batch exports to CSV, TXT, or JSONL without blocking the GUI.
     """
 
     progress = Signal(object, object)  # (written, total)
@@ -267,6 +429,9 @@ class BatchExportWorker(QThread):
         fmt: str = "csv",
         start_k: int = 1,
         end_k: Optional[int] = None,
+        compress_gzip: bool = False,
+        split_max_rows: int = 0,
+        write_sha256: bool = False,
         parent=None,
     ):
         super().__init__(parent)
@@ -276,63 +441,37 @@ class BatchExportWorker(QThread):
         self.fmt = fmt
         self.start_k = max(1, int(start_k))
         self.end_k = int(end_k) if end_k is not None else None
+        self.compress_gzip = bool(compress_gzip) or file_path.lower().endswith(".gz")
+        self.split_max_rows = max(0, int(split_max_rows or 0))
+        self.write_sha256 = bool(write_sha256)
         self._is_cancelled = False
 
     def cancel(self):
         self._is_cancelled = True
 
     def run(self):
-        import csv
-
         try:
             batch_id = self.batch["id"]
             batch_total = int(self.batch.get("requested_entries", 0))
             k1 = max(1, min(self.start_k, max(1, batch_total)))
             k2 = min(batch_total, self.end_k) if self.end_k is not None else batch_total
             total = max(0, k2 - k1 + 1)
-            written = 0
-            report_step = max(2_000, min(50_000, total // 100 or 1))
-            io_buf_bytes = 1024 * 1024
 
-            if self.fmt == "csv":
-                with open(self.file_path, "w", encoding="utf-8-sig", newline="", buffering=io_buf_bytes) as f:
-                    writer = csv.writer(f)
-                    writer.writerow(["Sequence", "Formatted Expression"])
-                    rows_batch = []
-                    for k, seq, expr in self.db_manager.iter_batch_entries(batch_id, start_k=k1, end_k=k2):
-                        if self._is_cancelled:
-                            break
-                        rows_batch.append((seq, expr))
-                        written += 1
-                        if len(rows_batch) >= 4096:
-                            writer.writerows(rows_batch)
-                            rows_batch.clear()
-                        if written % report_step == 0 or k == k2:
-                            self.progress.emit(written, total)
-                    if rows_batch and not self._is_cancelled:
-                        writer.writerows(rows_batch)
-            else:
-                with open(self.file_path, "w", encoding="utf-8", buffering=io_buf_bytes) as f:
-                    f.write(
-                        f"Batch #{batch_id} - Starting Value: {self.batch.get('starting_code', '')} (Range {k1:,}..{k2:,})\n"
-                    )
-                    f.write("Sequence\tFormatted Expression\n")
-                    f.write("=" * 100 + "\n")
-                    lines_batch = []
-                    for k, seq, expr in self.db_manager.iter_batch_entries(batch_id, start_k=k1, end_k=k2):
-                        if self._is_cancelled:
-                            break
-                        lines_batch.append(f"{seq}\t{expr}")
-                        written += 1
-                        if len(lines_batch) >= 4096:
-                            f.write("\n".join(lines_batch) + "\n")
-                            lines_batch.clear()
-                        if written % report_step == 0 or k == k2:
-                            self.progress.emit(written, total)
-                    if lines_batch and not self._is_cancelled:
-                        f.write("\n".join(lines_batch) + "\n")
-
-            self.finished.emit(written, self.file_path)
+            written, primary_path, _, _ = _stream_entries_export(
+                entries_iter=self.db_manager.iter_batch_entries(batch_id, start_k=k1, end_k=k2),
+                total=total,
+                file_path=self.file_path,
+                fmt=self.fmt,
+                txt_header_lines=[
+                    f"Batch #{batch_id} - Starting Value: {self.batch.get('starting_code', '')} (Range {k1:,}..{k2:,})"
+                ],
+                compress_gzip=self.compress_gzip,
+                split_max_rows=self.split_max_rows,
+                write_sha256=self.write_sha256,
+                is_cancelled=lambda: self._is_cancelled,
+                progress_cb=self.progress.emit,
+            )
+            self.finished.emit(written, primary_path)
         except Exception as exc:
             self.error.emit(str(exc))
 
@@ -415,148 +554,27 @@ class SeriesExportWorker(QThread):
     def cancel(self):
         self._is_cancelled = True
 
-    def _open_part_stream(self, path: str):
-        import gzip
-
-        if self.compress_gzip or path.lower().endswith(".gz"):
-            return gzip.open(path, "wt", encoding="utf-8-sig" if self.fmt == "csv" else "utf-8", newline="")
-        io_buf_bytes = 1024 * 1024
-        return open(
-            path,
-            "w",
-            encoding="utf-8-sig" if self.fmt == "csv" else "utf-8",
-            newline="" if self.fmt == "csv" else None,
-            buffering=io_buf_bytes,
-        )
-
-    def _part_path(self, part_idx: int) -> str:
-        import os
-
-        if self.split_max_rows <= 0:
-            if self.compress_gzip and not self.file_path.lower().endswith(".gz"):
-                return f"{self.file_path}.gz"
-            return self.file_path
-        base = self.file_path
-        is_gz = base.lower().endswith(".gz") or self.compress_gzip
-        if base.lower().endswith(".gz"):
-            base = base[:-3]
-        stem, ext = os.path.splitext(base)
-        gz_sfx = ".gz" if is_gz else ""
-        return f"{stem}_part_{part_idx:04d}{ext}{gz_sfx}"
-
-    def _write_sha256_manifest(self, paths: List[str]) -> None:
-        import hashlib
-        import os
-
-        if not paths:
-            return
-        manifest_path = f"{self._part_path(1) if len(paths) > 1 else paths[0]}.sha256"
-        if len(paths) > 1:
-            base = self.file_path[:-3] if self.file_path.lower().endswith(".gz") else self.file_path
-            manifest_path = f"{base}.sha256"
-        with open(manifest_path, "w", encoding="utf-8") as mf:
-            for p in paths:
-                if not os.path.isfile(p):
-                    continue
-                h = hashlib.sha256()
-                with open(p, "rb") as rf:
-                    while True:
-                        blk = rf.read(65_536)
-                        if not blk:
-                            break
-                        h.update(blk)
-                mf.write(f"{h.hexdigest()}  {os.path.basename(p)}\n")
-
     def run(self):
-        import csv
-        import json
-
         try:
-            written = 0
-            step = max(2_000, min(50_000, (self.total // 100) or 1))
-            dumps = json.dumps
-            part_idx = 1
-            part_rows = 0
-            part_paths: List[str] = []
+            header_lines = [f"AlphaNumeric Pattern Series - Starting Value: {self.start_val}"]
+            if self.mantra:
+                header_lines.append(f"Mantra or Doc Text: {self.mantra}")
+            header_lines.append(f"Total Exported Entries: {self.total:,}")
 
-            def _open_new_part():
-                nonlocal part_rows
-                p = self._part_path(part_idx)
-                part_paths.append(p)
-                part_rows = 0
-                fh = self._open_part_stream(p)
-                writer = None
-                if self.fmt == "csv":
-                    writer = csv.writer(fh)
-                    writer.writerow(["Sequence", "Formatted Expression"])
-                elif self.fmt == "txt":
-                    fh.write(f"AlphaNumeric Pattern Series - Starting Value: {self.start_val}\n")
-                    if self.mantra:
-                        fh.write(f"Mantra or Doc Text: {self.mantra}\n")
-                    fh.write(f"Total Exported Entries: {self.total:,}\n")
-                    fh.write("Sequence\tFormatted Expression\n")
-                    fh.write("=" * 100 + "\n")
-                return fh, writer
-
-            fh, writer = _open_new_part()
-            buf_rows: List[Tuple[str, str]] = []
-            buf_lines: List[str] = []
-
-            def _flush_buffers():
-                if self.fmt == "csv" and buf_rows and writer is not None:
-                    writer.writerows(buf_rows)
-                    buf_rows.clear()
-                elif buf_lines:
-                    fh.write("\n".join(buf_lines) + "\n")
-                    buf_lines.clear()
-
-            try:
-                for entry_num, seq, expr in self.entries_iter:
-                    if self._is_cancelled:
-                        break
-                    if self.fmt == "csv":
-                        buf_rows.append((seq, expr))
-                        if len(buf_rows) >= 4096:
-                            _flush_buffers()
-                    elif self.fmt == "jsonl":
-                        buf_lines.append(
-                            dumps({"entry": entry_num, "sequence": seq, "expression": expr}, ensure_ascii=False)
-                        )
-                        if len(buf_lines) >= 4096:
-                            _flush_buffers()
-                    else:
-                        buf_lines.append(f"{seq}\t{expr}")
-                        if len(buf_lines) >= 4096:
-                            _flush_buffers()
-
-                    written += 1
-                    part_rows += 1
-                    if written % step == 0 or written == self.total:
-                        self.progress.emit(written, self.total)
-
-                    if (
-                        self.split_max_rows > 0
-                        and part_rows >= self.split_max_rows
-                        and written < self.total
-                        and not self._is_cancelled
-                    ):
-                        _flush_buffers()
-                        fh.close()
-                        part_idx += 1
-                        fh, writer = _open_new_part()
-
-                if not self._is_cancelled:
-                    _flush_buffers()
-            finally:
-                try:
-                    fh.close()
-                except Exception:
-                    pass
-
-            if not self._is_cancelled:
-                if self.write_sha256:
-                    self._write_sha256_manifest(part_paths)
-                self.finished.emit(written, part_paths[0] if part_paths else self.file_path, self.fmt)
+            written, primary_path, _, was_cancelled = _stream_entries_export(
+                entries_iter=self.entries_iter,
+                total=self.total,
+                file_path=self.file_path,
+                fmt=self.fmt,
+                txt_header_lines=header_lines,
+                compress_gzip=self.compress_gzip,
+                split_max_rows=self.split_max_rows,
+                write_sha256=self.write_sha256,
+                is_cancelled=lambda: self._is_cancelled,
+                progress_cb=self.progress.emit,
+            )
+            if not was_cancelled:
+                self.finished.emit(written, primary_path, self.fmt)
         except Exception as exc:
             self.error.emit(str(exc))
 

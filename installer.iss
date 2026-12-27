@@ -2,7 +2,7 @@
 ; Inno Setup 7 Configuration Script (Includes Components, Source Code, & Dependency Auto-Installer)
 
 #define MyAppName "AlphaNumeric Pattern Series Generator"
-#define MyAppVersion "5.0.0"
+#define MyAppVersion "5.0.1"
 #define MyAppPublisher "Chotu TPP"
 #define MyAppExeName "AlphaNumericPatternSeries.exe"
 #define MyAppId "{{D377A37-9421-4DB3-A500-481E8CA10B1A}"
@@ -132,7 +132,13 @@ begin
     Result := True
   else if FileExists(ExpandConstant('{localappdata}\Programs\Python\Python313\python.exe')) then
     Result := True
+  else if FileExists(ExpandConstant('{localappdata}\Programs\Python\Python313-arm64\python.exe')) then
+    Result := True
   else if FileExists(ExpandConstant('{localappdata}\Programs\Python\Python312\python.exe')) then
+    Result := True
+  else if FileExists(ExpandConstant('{localappdata}\Programs\Python\Python312-arm64\python.exe')) then
+    Result := True
+  else if FileExists(ExpandConstant('{localappdata}\Programs\Python\Python311-arm64\python.exe')) then
     Result := True;
 end;
 
@@ -173,11 +179,11 @@ begin
     MemoText := '=== SYSTEM & DEPENDENCY CHECK RESULTS ===' + #13#10 + #13#10;
 
     if VCRedistDetected then
-      MemoText := MemoText + '[OK] Microsoft VC++ 2015-2022 x64 Runtime: INSTALLED' + #13#10
+      MemoText := MemoText + '[OK] Microsoft VC++ 2015-2022 {#TargetArch} Runtime: INSTALLED' + #13#10
     else if WizardIsComponentSelected('vcredist') then
-      MemoText := MemoText + '[ACTION] Microsoft VC++ x64 Runtime: MISSING -> Will auto-install!' + #13#10
+      MemoText := MemoText + '[ACTION] Microsoft VC++ {#TargetArch} Runtime: MISSING -> Will auto-install!' + #13#10
     else
-      MemoText := MemoText + '[INFO] Microsoft VC++ x64 Runtime: Not detected (auto-install skipped)' + #13#10;
+      MemoText := MemoText + '[INFO] Microsoft VC++ {#TargetArch} Runtime: Not detected (auto-install skipped)' + #13#10;
 
     if PythonDetected then
       MemoText := MemoText + '[OK] Python 3.x: INSTALLED on system' + #13#10

@@ -54,7 +54,12 @@ function Find-PythonExe {
             if ($resolved -and (Test-Path $resolved.Trim())) { $candidates += $resolved.Trim() }
         } catch {}
     }
-    foreach ($ver in @("Python313", "Python312", "Python311", "Python310")) {
+    $pyDirs = if ($ArchToken -eq "arm64") {
+        @("Python313-arm64", "Python313", "Python312-arm64", "Python312", "Python311-arm64", "Python311", "Python310")
+    } else {
+        @("Python313", "Python312", "Python311", "Python310", "Python313-arm64", "Python312-arm64")
+    }
+    foreach ($ver in $pyDirs) {
         $p1 = Join-Path $env:LOCALAPPDATA "Programs\Python\$ver\python.exe"
         $p2 = "C:\Program Files\$ver\python.exe"
         if (Test-Path $p1) { $candidates += $p1 }

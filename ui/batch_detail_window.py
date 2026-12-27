@@ -388,6 +388,9 @@ class BatchDetailWindow(QDialog):
         fmt: str,
         start_k: int = 1,
         end_k: Optional[int] = None,
+        compress_gzip: bool = False,
+        split_max_rows: int = 0,
+        write_sha256: bool = False,
     ):
         if self.total_entries == 0:
             QMessageBox.information(self, "Empty", "No entries to export.")
@@ -412,11 +415,16 @@ class BatchDetailWindow(QDialog):
             if confirm != QMessageBox.StandardButton.Yes:
                 return
 
-        ext = "csv" if fmt == "csv" else "txt"
-        filter_str = "CSV Files (*.csv);;All Files (*.*)" if fmt == "csv" else "Text Files (*.txt);;All Files (*.*)"
-        default_name = f"batch_{self.batch['id']}_{self.batch.get('starting_code', 'series')}.{ext}"
+        gz_ext = ".gz" if compress_gzip else ""
+        ext_map = {
+            "csv": ("CSV Files (*.csv *.csv.gz);;All Files (*.*)", "Export Batch as CSV"),
+            "jsonl": ("JSON Lines (*.jsonl *.jsonl.gz);;All Files (*.*)", "Export Batch as JSONL"),
+            "txt": ("Text Files (*.txt *.txt.gz);;All Files (*.*)", "Export Batch as TXT"),
+        }
+        filter_str, dialog_title = ext_map.get(fmt, ("Text Files (*.txt *.txt.gz);;All Files (*.*)", "Export Batch"))
+        default_name = f"batch_{self.batch['id']}_{self.batch.get('starting_code', 'series')}.{fmt}{gz_ext}"
         file_path, _ = QFileDialog.getSaveFileName(
-            self, f"Export Batch as {ext.upper()}", default_name, filter_str
+            self, dialog_title, default_name, filter_str
         )
         if not file_path:
             return
@@ -429,7 +437,16 @@ class BatchDetailWindow(QDialog):
         self.export_progress.setValue(0)
 
         self.export_worker = BatchExportWorker(
-            self.db_manager, self.batch, file_path, fmt=fmt, start_k=k1, end_k=k2, parent=self
+            self.db_manager,
+            self.batch,
+            file_path,
+            fmt=fmt,
+            start_k=k1,
+            end_k=k2,
+            compress_gzip=compress_gzip,
+            split_max_rows=split_max_rows,
+            write_sha256=write_sha256,
+            parent=self,
         )
         self.export_progress.canceled.connect(self.export_worker.cancel)
         self.export_worker.progress.connect(self._on_export_progress)
@@ -473,12 +490,15 @@ class BatchDetailWindow(QDialog):
         if self.total_entries == 0:
             QMessageBox.information(self, "Empty", "No entries to export.")
             return
-        dlg = RangeExportDialog(self.total_entries, formats=("txt", "csv"), parent=self)
+        dlg = RangeExportDialog(self.total_entries, formats=("txt", "csv", "jsonl"), parent=self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self._start_streaming_export(
                 dlg.selected_format,
                 start_k=dlg.selected_start,
                 end_k=dlg.selected_end,
+                compress_gzip=dlg.compress_gzip,
+                split_max_rows=dlg.split_max_rows,
+                write_sha256=dlg.write_sha256,
             )
 
     def closeEvent(self, event):

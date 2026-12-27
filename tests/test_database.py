@@ -510,3 +510,38 @@ def test_mantra_deduplication_and_database_chunk_splitting(tmp_path):
     assert new_id == 1601
     assert db.get_batch_by_id(new_id)["mantra_text"] == long_mantra
 
+
+def test_find_matching_batch_respects_mode_and_stride(temp_db):
+    """
+    Regression test: find_matching_batch must treat different progression_mode or stride
+    as distinct even when starting_code, count=1, first_sequence, and last_sequence match.
+    """
+    b_id = temp_db.save_batch(
+        "N01",
+        1,
+        "N02",
+        "N02",
+        mantra_text="",
+        progression_mode="numeric_padded",
+        stride=1,
+    )
+    assert (
+        temp_db.find_matching_batch(
+            "N01", 1, "N02", "N02", "", progression_mode="numeric_padded", stride=1
+        )
+        == b_id
+    )
+    assert (
+        temp_db.find_matching_batch(
+            "N01", 1, "N02", "N02", "", progression_mode="alphanum_base36", stride=1
+        )
+        is None
+    )
+    assert (
+        temp_db.find_matching_batch(
+            "N01", 1, "N02", "N02", "", progression_mode="numeric_padded", stride=2
+        )
+        is None
+    )
+
+

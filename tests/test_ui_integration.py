@@ -861,7 +861,7 @@ def test_v2_version_dark_docs_templates_jsonl_and_bounded_auto(qapp, tmp_path, m
     from core.version import APP_VERSION
     from ui.about_dialog import AboutDialog, DocumentationDialog
 
-    assert APP_VERSION == "5.0.0"
+    assert APP_VERSION == "5.0.1"
 
     db_path = str(tmp_path / "v2_features_test.sqlite3")
     db_mgr = DatabaseManager(db_path=db_path)
@@ -870,7 +870,7 @@ def test_v2_version_dark_docs_templates_jsonl_and_bounded_auto(qapp, tmp_path, m
     # Dark documentation dialog styling
     about = AboutDialog(parent=window)
     doc = DocumentationDialog(parent=about)
-    assert "v5.0.0" in doc.browser.toPlainText()
+    assert "v5.0.1" in doc.browser.toPlainText()
     assert "#1E222B" in doc.browser.styleSheet() or "#1e222b" in doc.browser.styleSheet().lower()
     doc.close()
     about.close()
@@ -1600,4 +1600,114 @@ def test_v5_arm64_modes_reverse_audit_tabs_checkpoints_and_split_gzip_export(qap
     with gzip.open(p1, "rt", encoding="utf-8-sig") as gz:
         gz_lines = [l.strip() for l in gz.readlines() if l.strip()]
     assert len(gz_lines) == 6  # header + 5 rows
+    win.close()
+
+
+def test_v501_regression_fixes(qapp, tmp_path):
+    """
+    Regression suite for v5.0.1 deep-debug fixes:
+    1. Multi-tab switch restores template combo/input, telemetry tiles, status labels, and filter.
+    2. Typing into Mantra immediately updates live preview + table formatted expression.
+    3. cancel_active_task re-enables export_range_btn.
+    4. BatchExportWorker honors gzip compression, part splitting, and SHA-256 manifest.
+    """
+    import gzip
+    import os
+    from ui.workers import BatchExportWorker
+
+    db_path = str(tmp_path / "v501_reg.sqlite3")
+    db = DatabaseManager(db_path=db_path)
+    win = MainWindow(db_manager=db)
+
+    # Tab 0: generate 10 entries with custom template + mantra
+    custom_idx = win.template_combo.findData("__custom__")
+    win.template_combo.setCurrentIndex(custom_idx)
+    win.template_input.setText("{CODE}-{MANTRA}")
+    win.mantra_input.setText("FIRST")
+    win.start_input.setText("TAB0A")
+    win.count_input.setValue(10)
+    win.generate_series()
+    if win.generation_worker:
+        wait_for_worker(win.generation_worker)
+
+    # Live {MANTRA} edit updates table row & preview immediately without regenerating
+    win.mantra_input.setText("SECOND")
+    qapp.processEvents()
+    _, row0_expr = win.table_model.get_row(0)
+    assert "-SECOND" in row0_expr
+    assert "-SECOND" in win.preview_text.text()
+
+    # Locking workspace tabs during active worker prevents mid-flight tab swaps
+    win._set_workspace_tabs_locked(True)
+    assert win.workspace_tab_bar.isEnabled() is False
+    assert win.add_tab_btn.isEnabled() is False
+    win._set_workspace_tabs_locked(False)
+    assert win.workspace_tab_bar.isEnabled() is True
+    assert win.add_tab_btn.isEnabled() is True
+
+    # Open Tab 1 with default template and different series
+    win.add_workspace_tab(start_value="TAB1A")
+    win.template_combo.setCurrentIndex(0)
+    win.count_input.setValue(4)
+    win.generate_series()
+    if win.generation_worker:
+        wait_for_worker(win.generation_worker)
+    assert win.tile_entries.value_lbl.text() == "4"
+
+    # Switch back to Tab 0 -> template, telemetry, status labels all restore cleanly
+    win.workspace_tab_bar.setCurrentIndex(0)
+    assert win.template_combo.currentData() == "__custom__"
+    assert win.template_input.text() == "{CODE}-{MANTRA}"
+    assert win.tile_entries.value_lbl.text() == "10"
+    assert "TAB0A" in win.status_start.text()
+
+    # cancel_active_task re-enables export_range_btn
+    class _DummyRunningWorker:
+        def __init__(self):
+            self.cancelled = False
+
+        def isRunning(self):
+            return True
+
+        def cancel(self):
+            self.cancelled = True
+
+        def wait(self, _ms):
+            return True
+
+    win.export_range_btn.setEnabled(False)
+    win.export_worker = _DummyRunningWorker()
+    win.cancel_active_task()
+    assert win.export_worker.cancelled is True
+    assert win.export_range_btn.isEnabled() is True
+    win.export_worker = None
+
+    # BatchExportWorker supports compress_gzip, split_max_rows, write_sha256
+    b_id = db.save_batch("BEXP1A", 10, "BEXP1B", "BEXP1K")
+    batch = db.get_batch_by_id(b_id)
+    out_batch_csv = str(tmp_path / "batch_slice.csv")
+    bw = BatchExportWorker(
+        db,
+        batch,
+        out_batch_csv,
+        fmt="csv",
+        start_k=1,
+        end_k=10,
+        compress_gzip=True,
+        split_max_rows=4,
+        write_sha256=True,
+        parent=win,
+    )
+    bw.start()
+    wait_for_worker(bw)
+
+    bp1 = str(tmp_path / "batch_slice_part_0001.csv.gz")
+    bp2 = str(tmp_path / "batch_slice_part_0002.csv.gz")
+    bp3 = str(tmp_path / "batch_slice_part_0003.csv.gz")
+    bsha = str(tmp_path / "batch_slice.csv.sha256")
+    assert os.path.isfile(bp1) and os.path.isfile(bp2) and os.path.isfile(bp3)
+    assert os.path.isfile(bsha)
+    with gzip.open(bp3, "rt", encoding="utf-8-sig") as gz:
+        p3_lines = [l.strip() for l in gz.readlines() if l.strip()]
+    assert len(p3_lines) == 3  # CSV header + remaining 2 rows
     win.close()
