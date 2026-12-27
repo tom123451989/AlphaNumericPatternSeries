@@ -116,6 +116,7 @@ class SpreadsheetTableModel(QAbstractTableModel):
         self._mode: str = "alpha_bijective"
         self._filter_query: str = ""
         self._filtered_indices: Optional[List[int]] = None
+        self._source_start_code: Optional[str] = None
 
     def set_template(self, template: Optional[str]) -> None:
         self.beginResetModel()
@@ -192,7 +193,7 @@ class SpreadsheetTableModel(QAbstractTableModel):
         self._filtered_indices = matched
         self._display_count = len(matched)
 
-    def set_codes(self, codes: List[str]) -> None:
+    def set_codes(self, codes: List[str], source_start: Optional[str] = None) -> None:
         """
         Set the generated sequence codes.
         Total elements is total_count + 1 (starting code + next codes).
@@ -200,6 +201,8 @@ class SpreadsheetTableModel(QAbstractTableModel):
         """
         self.beginResetModel()
         self.codes = codes
+        raw_virtual_start = getattr(codes, "raw_start_value", None)
+        self._source_start_code = source_start or raw_virtual_start or (codes[0] if codes else None)
         if hasattr(codes, "total_entries"):
             self._total_entries = codes.total_entries()
             self._stride = getattr(codes, "stride", self._stride)
@@ -219,6 +222,7 @@ class SpreadsheetTableModel(QAbstractTableModel):
         self._total_entries = 0
         self._display_count = 0
         self._filtered_indices = None
+        self._source_start_code = None
         self.endResetModel()
 
     def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
@@ -314,6 +318,10 @@ class SpreadsheetTableModel(QAbstractTableModel):
             return self.codes[0]
         return None
 
+    def get_canonical_start_code(self) -> Optional[str]:
+        """Return mask specification / inline alphabet string when applicable, else starting code."""
+        return self._source_start_code or self.get_starting_code()
+
     def iter_entries(self) -> Generator[Tuple[int, str, str], None, None]:
         """
         Yields ALL (entry_number, sequence_code, formatted_expression) in the full series in ascending order (1..N).
@@ -375,7 +383,7 @@ class SpreadsheetTableModel(QAbstractTableModel):
         stride = self._stride
         mantra = self._mantra
         if self._mode != "alpha_bijective" or stride != 1:
-            start_val = self.get_starting_code() or ""
+            start_val = self.get_canonical_start_code() or ""
             prev_code = None
             for idx in range(k1, k2 + 1):
                 if prev_code is None:
@@ -453,6 +461,44 @@ class SpreadsheetTableModel(QAbstractTableModel):
             sorted_cols = sorted(cols.keys())
             lines.append("\t".join(cols[c] for c in sorted_cols))
 
+        return "\n".join(lines)
+
+    def format_clipboard_rows(
+        self, selected_indexes: List[QModelIndex], copy_fmt: str = "tsv"
+    ) -> str:
+        """
+        Format selected (or all displayed) rows as 'tsv', 'codes', or 'jsonl'.
+        """
+        import json
+
+        fmt = (copy_fmt or "tsv").lower()
+        if fmt == "tsv":
+            return self.get_tsv_for_selection(selected_indexes)
+
+        if selected_indexes:
+            row_indices = sorted(
+                {idx.row() for idx in selected_indexes if 0 <= idx.row() < self._display_count}
+            )
+        else:
+            row_indices = list(range(self._display_count))
+
+        lines = []
+        for r in row_indices:
+            entry_idx = self._entry_idx_for_row(r)
+            seq = self.codes[entry_idx]
+            if fmt == "codes":
+                lines.append(seq)
+            elif fmt == "jsonl":
+                lines.append(
+                    json.dumps(
+                        {
+                            "entry": entry_idx,
+                            "sequence": seq,
+                            "expression": self._format_row_expr(entry_idx),
+                        },
+                        ensure_ascii=False,
+                    )
+                )
         return "\n".join(lines)
 
 

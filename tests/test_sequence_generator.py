@@ -129,3 +129,59 @@ def test_validation_errors():
     assert MAX_ENTRIES_LIMIT is None
     trillion_seq = generate_sequence_codes("A1A", 1_000_000_000_000)
     assert trillion_seq.total_entries() == 1_000_000_000_000
+
+
+def test_masked_template_mixed_radix_and_bounds():
+    from core.sequence_generator import compute_code_distance, lookup_code_at_offset
+
+    codes = generate_sequence_codes("NODE-{A:1}-{N:2}", 5, mode="masked_template", stride=1)
+    assert codes == [
+        "NODE-A-00",
+        "NODE-A-01",
+        "NODE-A-02",
+        "NODE-A-03",
+        "NODE-A-04",
+        "NODE-A-05",
+    ]
+
+    # Rollover across numeric segment into next alphabetic letter + anchored start
+    rollover = generate_sequence_codes(
+        "NODE-{A:1}-{N:2}@NODE-A-98", 3, mode="masked_template", stride=1
+    )
+    assert rollover == ["NODE-A-98", "NODE-A-99", "NODE-B-00", "NODE-B-01"]
+
+    # Hex + Base36 virtual trillions lookup & reverse distance solver
+    seq, src, _ = lookup_code_at_offset("LOT-{H:4}-{X:6}", 1_000_000, mode="masked_template", stride=3)
+    dist = compute_code_distance("LOT-{H:4}-{X:6}", seq, mode="masked_template", stride=3)
+    assert dist["entry_index"] == 1_000_000
+    assert dist["exact_on_stride"] is True
+
+    # Overflow capacity raises clean ValueError
+    with pytest.raises(ValueError, match="capacity"):
+        generate_sequence_codes("PRE-{A:1}-{N:1}", 260, mode="masked_template")
+
+
+def test_custom_alphabet_crockford_and_validation():
+    from core.sequence_generator import (
+        CROCKFORD_BASE32_ALPHABET,
+        compute_code_distance,
+        validate_custom_alphabet,
+    )
+
+    assert validate_custom_alphabet(None) == CROCKFORD_BASE32_ALPHABET
+    codes = generate_sequence_codes("DEV-08", 4, mode="custom_alphabet")
+    # Crockford skips 'I', 'L', 'O', 'U': 8 -> 9 -> A -> B -> C
+    assert codes == ["DEV-08", "DEV-09", "DEV-0A", "DEV-0B", "DEV-0C"]
+
+    # Portable inline alphabet specification with duplicate rejection
+    inline = generate_sequence_codes("S-A|ABCD", 4, mode="custom_alphabet", stride=2)
+    assert inline == ["S-A|ABCD"[:3], "S-C", "S-BA", "S-BC", "S-CA"]
+    dist = compute_code_distance("S-A|ABCD", "S-CA", mode="custom_alphabet", stride=2)
+    assert dist["entry_index"] == 4 and dist["exact_on_stride"] is True
+
+    with pytest.raises(ValueError, match="duplicate"):
+        validate_custom_alphabet("AAB")
+    with pytest.raises(ValueError, match="at least 2"):
+        validate_custom_alphabet("X")
+    with pytest.raises(ValueError, match="whitespace"):
+        validate_custom_alphabet("A B")

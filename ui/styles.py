@@ -16,6 +16,7 @@ ACCENT_PRESETS: Dict[str, Dict[str, Dict[str, str]]] = {
             "accent_primary": "#4CC2FF",
             "accent_solid": "#0078D4",
             "accent_solid_hover": "#1886DF",
+            "accent_solid_pressed": "#005A9E",
             "accent_tint": "#173047",
             "border_focus": "#4CC2FF",
             "table_select_bg": "#153D5E",
@@ -25,6 +26,7 @@ ACCENT_PRESETS: Dict[str, Dict[str, Dict[str, str]]] = {
             "accent_primary": "#0078D4",
             "accent_solid": "#0078D4",
             "accent_solid_hover": "#106EBE",
+            "accent_solid_pressed": "#005A9E",
             "accent_tint": "#E0F2FE",
             "border_focus": "#0078D4",
             "table_select_bg": "#E0F2FE",
@@ -37,17 +39,19 @@ ACCENT_PRESETS: Dict[str, Dict[str, Dict[str, str]]] = {
             "accent_primary": "#34D399",
             "accent_solid": "#059669",
             "accent_solid_hover": "#10B981",
+            "accent_solid_pressed": "#047857",
             "accent_tint": "#113A2F",
             "border_focus": "#34D399",
             "table_select_bg": "#114436",
             "table_select_fg": "#ECFDF5",
         },
         "light": {
-            "accent_primary": "#059669",
-            "accent_solid": "#059669",
-            "accent_solid_hover": "#047857",
+            "accent_primary": "#047857",
+            "accent_solid": "#047857",
+            "accent_solid_hover": "#065F46",
+            "accent_solid_pressed": "#064E3B",
             "accent_tint": "#D1FAE5",
-            "border_focus": "#059669",
+            "border_focus": "#047857",
             "table_select_bg": "#D1FAE5",
             "table_select_fg": "#065F46",
         },
@@ -58,17 +62,19 @@ ACCENT_PRESETS: Dict[str, Dict[str, Dict[str, str]]] = {
             "accent_primary": "#A78BFA",
             "accent_solid": "#7C3AED",
             "accent_solid_hover": "#8B5CF6",
+            "accent_solid_pressed": "#6D28D9",
             "accent_tint": "#2A1F47",
             "border_focus": "#A78BFA",
             "table_select_bg": "#362761",
             "table_select_fg": "#F5F3FF",
         },
         "light": {
-            "accent_primary": "#7C3AED",
-            "accent_solid": "#7C3AED",
-            "accent_solid_hover": "#6D28D9",
+            "accent_primary": "#6D28D9",
+            "accent_solid": "#6D28D9",
+            "accent_solid_hover": "#5B21B6",
+            "accent_solid_pressed": "#4C1D95",
             "accent_tint": "#EDE9FE",
-            "border_focus": "#7C3AED",
+            "border_focus": "#6D28D9",
             "table_select_bg": "#EDE9FE",
             "table_select_fg": "#5B21B6",
         },
@@ -77,21 +83,69 @@ ACCENT_PRESETS: Dict[str, Dict[str, Dict[str, str]]] = {
         "label": "Amber",
         "dark": {
             "accent_primary": "#FBBF24",
-            "accent_solid": "#D97706",
-            "accent_solid_hover": "#F59E0B",
+            "accent_solid": "#B45309",
+            "accent_solid_hover": "#D97706",
+            "accent_solid_pressed": "#92400E",
             "accent_tint": "#3D2B10",
             "border_focus": "#FBBF24",
             "table_select_bg": "#4B3513",
             "table_select_fg": "#FFFBEB",
         },
         "light": {
-            "accent_primary": "#D97706",
-            "accent_solid": "#D97706",
-            "accent_solid_hover": "#B45309",
+            "accent_primary": "#B45309",
+            "accent_solid": "#B45309",
+            "accent_solid_hover": "#92400E",
+            "accent_solid_pressed": "#78350F",
             "accent_tint": "#FEF3C7",
-            "border_focus": "#D97706",
+            "border_focus": "#B45309",
             "table_select_bg": "#FEF3C7",
             "table_select_fg": "#92400E",
+        },
+    },
+    "rose": {
+        "label": "Rose",
+        "dark": {
+            "accent_primary": "#FB7185",
+            "accent_solid": "#E11D48",
+            "accent_solid_hover": "#F43F5E",
+            "accent_solid_pressed": "#BE123C",
+            "accent_tint": "#451220",
+            "border_focus": "#FB7185",
+            "table_select_bg": "#581629",
+            "table_select_fg": "#FFF1F2",
+        },
+        "light": {
+            "accent_primary": "#BE123C",
+            "accent_solid": "#BE123C",
+            "accent_solid_hover": "#9F1239",
+            "accent_solid_pressed": "#881337",
+            "accent_tint": "#FFE4E6",
+            "border_focus": "#BE123C",
+            "table_select_bg": "#FFE4E6",
+            "table_select_fg": "#9F1239",
+        },
+    },
+    "slate": {
+        "label": "Slate",
+        "dark": {
+            "accent_primary": "#94A3B8",
+            "accent_solid": "#475569",
+            "accent_solid_hover": "#64748B",
+            "accent_solid_pressed": "#334155",
+            "accent_tint": "#1E293B",
+            "border_focus": "#94A3B8",
+            "table_select_bg": "#334155",
+            "table_select_fg": "#F8FAFC",
+        },
+        "light": {
+            "accent_primary": "#334155",
+            "accent_solid": "#334155",
+            "accent_solid_hover": "#1E293B",
+            "accent_solid_pressed": "#0F172A",
+            "accent_tint": "#E2E8F0",
+            "border_focus": "#334155",
+            "table_select_bg": "#E2E8F0",
+            "table_select_fg": "#1E293B",
         },
     },
 }
@@ -117,6 +171,7 @@ DARK_PALETTE: Dict[str, str] = {
     "accent_primary": "#4CC2FF",
     "accent_solid": "#0078D4",
     "accent_solid_hover": "#1886DF",
+    "accent_solid_pressed": "#005A9E",
     "accent_tint": "#173047",
     "status_success": "#34D399",
     "status_success_solid": "#107C41",
@@ -148,6 +203,7 @@ LIGHT_PALETTE: Dict[str, str] = {
     "accent_primary": "#0078D4",
     "accent_solid": "#0078D4",
     "accent_solid_hover": "#106EBE",
+    "accent_solid_pressed": "#005A9E",
     "accent_tint": "#E0F2FE",
     "status_success": "#0E7A3D",
     "status_success_solid": "#107C41",
@@ -542,6 +598,7 @@ QPushButton#PresetChipBtn:hover {{
 QPushButton#PrimaryButton {{
     background-color: {p['accent_solid']};
     border: 1px solid {p['accent_solid_hover']};
+    border-radius: 8px;
     color: #ffffff;
     font-weight: 600;
 }}
@@ -551,7 +608,7 @@ QPushButton#PrimaryButton:hover {{
 }}
 
 QPushButton#PrimaryButton:pressed {{
-    background-color: #005A9E;
+    background-color: {p.get('accent_solid_pressed', p['accent_solid_hover'])};
 }}
 
 QPushButton#PrimaryButton:disabled {{
@@ -564,6 +621,7 @@ QPushButton#PrimaryButton:disabled {{
 QPushButton#SuccessButton {{
     background-color: {p['status_success_solid']};
     border: 1px solid {p['status_success_hover']};
+    border-radius: 8px;
     color: #ffffff;
     font-weight: 600;
 }}
@@ -576,10 +634,17 @@ QPushButton#SuccessButton:pressed {{
     background-color: #0B5C30;
 }}
 
+QPushButton#SuccessButton:disabled {{
+    background-color: {p['bg_surface_pressed']};
+    border-color: {p['border_subtle']};
+    color: {p['text_muted']};
+}}
+
 /* Danger Button */
 QPushButton#DangerButton {{
     background-color: {p['status_danger_solid']};
     border: 1px solid {p['status_danger']};
+    border-radius: 8px;
     color: #ffffff;
     font-weight: 600;
 }}

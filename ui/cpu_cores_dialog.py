@@ -114,8 +114,8 @@ class CpuCoresDialog(QDialog):
 
         # Explanation label
         self.info_lbl = QLabel()
+        self.info_lbl.setObjectName("HeaderSubtitle")
         self.info_lbl.setWordWrap(True)
-        self.info_lbl.setStyleSheet("color: #475569; font-size: 12px;")
         hw_layout.addWidget(self.info_lbl)
         self._update_info_text()
 

@@ -22,9 +22,21 @@ PROGRESSION_MODES: Tuple[Tuple[str, str], ...] = (
     ("alpha_bijective", "Trailing Letters (Bijective A-Z)"),
     ("numeric_padded", "Trailing Numbers (Zero-Padded 0-9)"),
     ("alphanum_base36", "Alphanumeric Hybrid (Base-36 0-9A-Z)"),
+    ("masked_template", "Structured Mask ({A:2}-{N:4} / Hex / Base36)"),
+    ("custom_alphabet", "Custom Alphabet (Crockford Base32 / User Set)"),
 )
 _VALID_MODES = {m[0] for m in PROGRESSION_MODES}
 _BASE36_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+CROCKFORD_BASE32_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+_MASK_ALPHABETS: Dict[str, str] = {
+    "A": "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "N": "0123456789",
+    "H": "0123456789ABCDEF",
+    "X": _BASE36_ALPHABET,
+}
+_MASK_TOKEN_RE = re.compile(r"\{([ANHX]):(\d+)\}")
 
 # Precomputed 2-letter bijective base-26 table ('AA'..'ZZ') to halve BigInt divmod loops.
 _PAIR_TABLE: Tuple[str, ...] = tuple(
@@ -172,15 +184,37 @@ class VirtualCodesSequence:
         count: int,
         mode: str = "alpha_bijective",
         stride: int = 1,
+        alphabet: Optional[str] = None,
     ):
         self.mode = validate_progression_mode(mode)
         self.stride = max(1, int(stride))
-        self.start_value = start_value
+        self.raw_start_value = start_value
         self.count = int(count)
-        self.prefix, suffix = split_code_for_mode(start_value, self.mode)
-        self.suffix = suffix
-        self.suffix_width = len(suffix)
-        self.start_num = _decode_suffix(suffix, self.mode)
+        self.alphabet = alphabet
+        if self.mode == "masked_template":
+            spec, init_num, concrete_start = _prepare_masked_start(start_value)
+            _validate_mask_capacity(spec, init_num, self.count, self.stride)
+            self._mask_spec = spec
+            self.start_num = init_num
+            self.start_value = concrete_start
+            self.prefix = spec["raw_mask"]
+            self.suffix = concrete_start
+            self.suffix_width = len(concrete_start)
+        elif self.mode == "custom_alphabet":
+            self.prefix, suffix, resolved_alpha = _split_custom_alphabet_code(start_value, alphabet)
+            self.alphabet = resolved_alpha
+            self.suffix = suffix
+            self.suffix_width = len(suffix)
+            self.start_num = _decode_custom_alphabet(suffix, resolved_alpha)
+            self.start_value = f"{self.prefix}{suffix}"
+            self._mask_spec = None
+        else:
+            self.prefix, suffix = split_code_for_mode(start_value, self.mode)
+            self.suffix = suffix
+            self.suffix_width = len(suffix)
+            self.start_num = _decode_suffix(suffix, self.mode)
+            self.start_value = start_value
+            self._mask_spec = None
         self._len = self.count + 1
 
     def total_entries(self) -> int:
@@ -205,7 +239,12 @@ class VirtualCodesSequence:
             raise IndexError(f"Index {idx} out of range (0..{self._len - 1})")
         if idx == 0:
             return self.start_value
-        encoded = _encode_suffix(self.start_num + idx * self.stride, self.mode, self.suffix_width)
+        rank = self.start_num + idx * self.stride
+        if self.mode == "masked_template":
+            return _encode_masked_rank(self._mask_spec, rank)
+        if self.mode == "custom_alphabet":
+            return f"{self.prefix}{_encode_custom_alphabet(rank, self.alphabet, self.suffix_width)}"
+        encoded = _encode_suffix(rank, self.mode, self.suffix_width)
         return f"{self.prefix}{encoded}"
 
     def __getitem__(self, idx):
@@ -222,6 +261,24 @@ class VirtualCodesSequence:
             for _ in range(self.count):
                 _odometer_next(buf)
                 yield f"{prefix}{buf.decode('ascii')}"
+            return
+        if self.mode == "masked_template":
+            spec = self._mask_spec
+            stride = self.stride
+            cur = self.start_num
+            for _ in range(self.count):
+                cur += stride
+                yield _encode_masked_rank(spec, cur)
+            return
+        if self.mode == "custom_alphabet":
+            prefix = self.prefix
+            alpha = self.alphabet
+            width = self.suffix_width
+            stride = self.stride
+            cur = self.start_num
+            for _ in range(self.count):
+                cur += stride
+                yield f"{prefix}{_encode_custom_alphabet(cur, alpha, width)}"
             return
         prefix = self.prefix
         mode = self.mode
@@ -345,6 +402,217 @@ def validate_progression_mode(mode: Optional[str]) -> str:
     return cleaned
 
 
+def validate_custom_alphabet(alphabet: Optional[str]) -> str:
+    """
+    Validate a custom positional alphabet: must be >= 2 characters, no duplicates,
+    no whitespace, and no '|' delimiter. Defaults to Crockford Base32.
+    """
+    raw = CROCKFORD_BASE32_ALPHABET if alphabet is None else str(alphabet)
+    if not raw or len(raw) < 2:
+        raise ValueError("Custom alphabet must contain at least 2 distinct characters.")
+    if any(ch.isspace() for ch in raw):
+        raise ValueError("Custom alphabet cannot contain whitespace characters.")
+    if "|" in raw or "@" in raw:
+        raise ValueError("Custom alphabet cannot contain reserved delimiters '|' or '@'.")
+    if len(set(raw)) != len(raw):
+        raise ValueError("Custom alphabet must not contain duplicate characters.")
+    return raw
+
+
+def _split_custom_alphabet_code(
+    start_value: str, alphabet: Optional[str] = None
+) -> Tuple[str, str, str]:
+    """
+    Parse `CODE` or `CODE|ALPHABET` for `custom_alphabet` mode, returning
+    `(prefix, trailing_suffix, resolved_alphabet)`.
+    """
+    if not start_value or not str(start_value).strip():
+        raise ValueError("Starting value cannot be empty.")
+    raw = str(start_value).strip()
+    if "|" in raw:
+        code_part, alpha_part = raw.split("|", 1)
+        resolved_alpha = validate_custom_alphabet(alpha_part)
+    else:
+        code_part = raw
+        resolved_alpha = validate_custom_alphabet(alphabet)
+
+    code_clean = code_part.strip()
+    if not code_clean:
+        raise ValueError("Starting code before '|' cannot be empty.")
+    alpha_set = set(resolved_alpha)
+    idx = len(code_clean) - 1
+    if code_clean.upper() != code_clean and all(c in alpha_set for c in code_clean.upper() if c.isalpha()):
+        pass
+    # Normalize uppercase if custom alphabet is uppercase-only
+    has_lower_in_alpha = any(c.islower() for c in resolved_alpha)
+    normalized_code = code_clean if has_lower_in_alpha else code_clean.upper()
+    idx = len(normalized_code) - 1
+    while idx >= 0 and normalized_code[idx] in alpha_set:
+        idx -= 1
+    suffix = normalized_code[idx + 1 :]
+    if not suffix:
+        raise ValueError(
+            f"Starting value '{code_clean}' must end with characters from the active alphabet ({resolved_alpha})."
+        )
+    prefix = code_clean[: idx + 1]
+    return prefix, suffix, resolved_alpha
+
+
+def _decode_custom_alphabet(suffix: str, alphabet: str) -> int:
+    base = len(alphabet)
+    char_to_val = {ch: idx for idx, ch in enumerate(alphabet)}
+    val = 0
+    for ch in suffix:
+        if ch not in char_to_val:
+            raise ValueError(f"Character '{ch}' is not in custom alphabet '{alphabet}'.")
+        val = val * base + char_to_val[ch]
+    return val
+
+
+def _encode_custom_alphabet(number: int, alphabet: str, min_width: int = 1) -> str:
+    if number < 0:
+        raise ValueError("Custom alphabet sequence index cannot be negative.")
+    base = len(alphabet)
+    if number == 0:
+        return alphabet[0] * max(1, min_width)
+    chars: List[str] = []
+    cur = number
+    while cur > 0:
+        cur, rem = divmod(cur, base)
+        chars.append(alphabet[rem])
+    encoded = "".join(reversed(chars))
+    if len(encoded) < min_width:
+        encoded = (alphabet[0] * (min_width - len(encoded))) + encoded
+    return encoded
+
+
+def parse_mask_template(mask_str: str) -> Dict[str, Any]:
+    """
+    Parse a mixed-radix mask like 'NODE-{A:2}-{N:4}' into literals, segment specs,
+    mixed radixes, and exact finite capacity.
+    Supported segment types: A (A-Z), N (0-9), H (0-9A-F), X (0-9A-Z).
+    """
+    cleaned = str(mask_str or "").strip()
+    if not cleaned:
+        raise ValueError("Mask pattern cannot be empty.")
+    literals: List[str] = []
+    segments: List[Dict[str, Any]] = []
+    pos = 0
+    for m in _MASK_TOKEN_RE.finditer(cleaned):
+        literals.append(cleaned[pos : m.start()])
+        kind = m.group(1)
+        width = int(m.group(2))
+        if width < 1 or width > 256:
+            raise ValueError(f"Mask segment width must be between 1 and 256 (got {width}).")
+        alpha = _MASK_ALPHABETS[kind]
+        seg_cap = len(alpha) ** width
+        segments.append(
+            {
+                "kind": kind,
+                "width": width,
+                "alphabet": alpha,
+                "base": len(alpha),
+                "capacity": seg_cap,
+            }
+        )
+        pos = m.end()
+    literals.append(cleaned[pos:])
+    if not segments:
+        raise ValueError(
+            "Structured mask must contain at least one placeholder like {A:2}, {N:4}, {H:4}, or {X:3}."
+        )
+    # Reject malformed stray braces outside valid {T:W} tokens
+    for lit in literals:
+        if "{" in lit or "}" in lit:
+            raise ValueError(
+                f"Invalid mask placeholder syntax near '{lit}'. Use {{A:n}}, {{N:n}}, {{H:n}}, or {{X:n}}."
+            )
+    total_cap = 1
+    for seg in segments:
+        total_cap *= seg["capacity"]
+    return {
+        "raw_mask": cleaned,
+        "literals": literals,
+        "segments": segments,
+        "total_capacity": total_cap,
+    }
+
+
+def _encode_masked_rank(spec: Dict[str, Any], rank: int) -> str:
+    total_cap = spec["total_capacity"]
+    if rank < 0 or rank >= total_cap:
+        raise ValueError(
+            f"Sequence rank {rank:,} exceeds mask '{spec['raw_mask']}' capacity of {total_cap:,} codes."
+        )
+    literals = spec["literals"]
+    segments = spec["segments"]
+    seg_strings: List[str] = [""] * len(segments)
+    rem = rank
+    for idx in range(len(segments) - 1, -1, -1):
+        seg = segments[idx]
+        rem, local_val = divmod(rem, seg["capacity"])
+        seg_strings[idx] = _encode_custom_alphabet(local_val, seg["alphabet"], min_width=seg["width"])
+    out_parts: List[str] = []
+    for i, s_str in enumerate(seg_strings):
+        out_parts.append(literals[i])
+        out_parts.append(s_str)
+    out_parts.append(literals[-1])
+    return "".join(out_parts)
+
+
+def _decode_masked_code(spec: Dict[str, Any], concrete_code: str) -> int:
+    literals = spec["literals"]
+    segments = spec["segments"]
+    expected_len = sum(len(l) for l in literals) + sum(s["width"] for s in segments)
+    code_str = str(concrete_code or "").strip()
+    if len(code_str) != expected_len:
+        raise ValueError(
+            f"Code '{code_str}' length ({len(code_str)}) does not match mask '{spec['raw_mask']}' length ({expected_len})."
+        )
+    pos = 0
+    rank = 0
+    for i, seg in enumerate(segments):
+        lit = literals[i]
+        if code_str[pos : pos + len(lit)] != lit:
+            raise ValueError(
+                f"Code '{code_str}' does not match expected literal '{lit}' in mask '{spec['raw_mask']}'."
+            )
+        pos += len(lit)
+        chunk = code_str[pos : pos + seg["width"]].upper()
+        pos += seg["width"]
+        local_val = _decode_custom_alphabet(chunk, seg["alphabet"])
+        rank = rank * seg["capacity"] + local_val
+    tail = literals[-1]
+    if code_str[pos:] != tail:
+        raise ValueError(
+            f"Code '{code_str}' does not match trailing literal '{tail}' in mask '{spec['raw_mask']}'."
+        )
+    return rank
+
+
+def _prepare_masked_start(start_value: str) -> Tuple[Dict[str, Any], int, str]:
+    raw = str(start_value or "").strip()
+    if not raw:
+        raise ValueError("Starting value cannot be empty.")
+    if "@" in raw:
+        mask_part, anchor_part = raw.split("@", 1)
+        spec = parse_mask_template(mask_part)
+        init_num = _decode_masked_code(spec, anchor_part)
+        return spec, init_num, _encode_masked_rank(spec, init_num)
+    spec = parse_mask_template(raw)
+    return spec, 0, _encode_masked_rank(spec, 0)
+
+
+def _validate_mask_capacity(spec: Dict[str, Any], init_num: int, count: int, stride: int) -> None:
+    max_rank = init_num + int(count) * max(1, int(stride))
+    if max_rank >= spec["total_capacity"]:
+        available = max(0, (spec["total_capacity"] - 1 - init_num) // max(1, int(stride)))
+        raise ValueError(
+            f"Mask '{spec['raw_mask']}' supports at most {available:,} more steps "
+            f"(capacity {spec['total_capacity']:,}); requested {count:,} with stride {stride}."
+        )
+
+
 def _int_to_base36(number: int) -> str:
     if number < 0:
         raise ValueError("Base-36 value cannot be negative.")
@@ -379,11 +647,19 @@ def _encode_suffix(number: int, mode: str, min_width: int = 1) -> str:
     raise ValueError(f"Unsupported progression mode: '{mode}'")
 
 
-def split_code_for_mode(start_value: str, mode: str = "alpha_bijective") -> Tuple[str, str]:
+def split_code_for_mode(
+    start_value: str, mode: str = "alpha_bijective", alphabet: Optional[str] = None
+) -> Tuple[str, str]:
     """Split a starting code into (prefix, suffix) according to the active progression mode."""
     mode = validate_progression_mode(mode)
     if mode == "alpha_bijective":
         return split_start_code(start_value)
+    if mode == "masked_template":
+        spec, _, concrete_start = _prepare_masked_start(start_value)
+        return spec["raw_mask"], concrete_start
+    if mode == "custom_alphabet":
+        prefix, suffix, _ = _split_custom_alphabet_code(start_value, alphabet)
+        return prefix, suffix
     if not start_value or not start_value.strip():
         raise ValueError("Starting value cannot be empty.")
     cleaned = start_value.strip()
@@ -407,6 +683,7 @@ def generate_sequence_codes(
     count: int,
     mode: str = "alpha_bijective",
     stride: int = 1,
+    alphabet: Optional[str] = None,
 ):
     """
     Generate the starting code and the next `count` sequence codes.
@@ -421,7 +698,28 @@ def generate_sequence_codes(
         raise ValueError("Number of entries must be at least 1.")
 
     if count > 250_000:
-        return VirtualCodesSequence(start_value, count, mode=mode, stride=stride)
+        return VirtualCodesSequence(start_value, count, mode=mode, stride=stride, alphabet=alphabet)
+
+    if mode == "masked_template":
+        spec, cur, concrete_start = _prepare_masked_start(start_value)
+        _validate_mask_capacity(spec, cur, count, stride)
+        codes = [concrete_start]
+        append = codes.append
+        for _ in range(count):
+            cur += stride
+            append(_encode_masked_rank(spec, cur))
+        return codes
+
+    if mode == "custom_alphabet":
+        prefix, suffix, resolved_alpha = _split_custom_alphabet_code(start_value, alphabet)
+        width = len(suffix)
+        cur = _decode_custom_alphabet(suffix, resolved_alpha)
+        codes = [f"{prefix}{suffix}"]
+        append = codes.append
+        for _ in range(count):
+            cur += stride
+            append(f"{prefix}{_encode_custom_alphabet(cur, resolved_alpha, width)}")
+        return codes
 
     prefix, suffix = split_code_for_mode(start_value, mode)
     if mode == "alpha_bijective" and stride == 1:
@@ -497,6 +795,7 @@ def lookup_code_at_offset(
     mode: str = "alpha_bijective",
     stride: int = 1,
     mantra: str = "",
+    alphabet: Optional[str] = None,
 ) -> Tuple[str, str, str]:
     """
     Compute (sequence_code, source_code, formatted_expression) at any arbitrary-precision
@@ -509,15 +808,33 @@ def lookup_code_at_offset(
     mode = validate_progression_mode(mode)
     if idx < 1:
         raise ValueError("Entry index must be at least 1.")
-    prefix, suffix = split_code_for_mode(start_value, mode)
-    width = len(suffix)
-    start_num = _decode_suffix(suffix, mode)
-    source_code = (
-        start_value.strip()
-        if idx == 1
-        else f"{prefix}{_encode_suffix(start_num + (idx - 1) * step, mode, width)}"
-    )
-    seq_code = f"{prefix}{_encode_suffix(start_num + idx * step, mode, width)}"
+
+    if mode == "masked_template":
+        spec, start_num, concrete_start = _prepare_masked_start(start_value)
+        _validate_mask_capacity(spec, start_num, idx, step)
+        source_code = concrete_start if idx == 1 else _encode_masked_rank(spec, start_num + (idx - 1) * step)
+        seq_code = _encode_masked_rank(spec, start_num + idx * step)
+    elif mode == "custom_alphabet":
+        prefix, suffix, resolved_alpha = _split_custom_alphabet_code(start_value, alphabet)
+        width = len(suffix)
+        start_num = _decode_custom_alphabet(suffix, resolved_alpha)
+        source_code = (
+            f"{prefix}{suffix}"
+            if idx == 1
+            else f"{prefix}{_encode_custom_alphabet(start_num + (idx - 1) * step, resolved_alpha, width)}"
+        )
+        seq_code = f"{prefix}{_encode_custom_alphabet(start_num + idx * step, resolved_alpha, width)}"
+    else:
+        prefix, suffix = split_code_for_mode(start_value, mode)
+        width = len(suffix)
+        start_num = _decode_suffix(suffix, mode)
+        source_code = (
+            start_value.strip()
+            if idx == 1
+            else f"{prefix}{_encode_suffix(start_num + (idx - 1) * step, mode, width)}"
+        )
+        seq_code = f"{prefix}{_encode_suffix(start_num + idx * step, mode, width)}"
+
     expr = format_expression(
         source_code,
         template=template,
@@ -533,6 +850,7 @@ def compute_code_distance(
     target_value: str,
     mode: str = "alpha_bijective",
     stride: int = 1,
+    alphabet: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     O(L) reverse rank / distance solver between any `start_value` and `target_value`.
@@ -540,14 +858,32 @@ def compute_code_distance(
     """
     mode = validate_progression_mode(mode)
     step = max(1, int(stride))
-    s_prefix, s_suffix = split_code_for_mode(start_value, mode)
-    t_prefix, t_suffix = split_code_for_mode(target_value, mode)
-    if s_prefix != t_prefix:
-        raise ValueError(
-            f"Prefix mismatch: '{s_prefix}' (start) vs '{t_prefix}' (target)."
-        )
-    s_num = _decode_suffix(s_suffix, mode)
-    t_num = _decode_suffix(t_suffix, mode)
+    if mode == "masked_template":
+        spec, s_num, _ = _prepare_masked_start(start_value)
+        t_clean = str(target_value or "").strip()
+        if "@" in t_clean:
+            _, t_clean = t_clean.split("@", 1)
+        t_num = _decode_masked_code(spec, t_clean)
+        s_prefix = spec["raw_mask"]
+    elif mode == "custom_alphabet":
+        s_prefix, s_suffix, resolved_alpha = _split_custom_alphabet_code(start_value, alphabet)
+        t_prefix, t_suffix, t_alpha = _split_custom_alphabet_code(target_value, resolved_alpha)
+        if s_prefix != t_prefix:
+            raise ValueError(f"Prefix mismatch: '{s_prefix}' (start) vs '{t_prefix}' (target).")
+        if t_alpha != resolved_alpha:
+            raise ValueError("Target alphabet differs from starting custom alphabet.")
+        s_num = _decode_custom_alphabet(s_suffix, resolved_alpha)
+        t_num = _decode_custom_alphabet(t_suffix, resolved_alpha)
+    else:
+        s_prefix, s_suffix = split_code_for_mode(start_value, mode)
+        t_prefix, t_suffix = split_code_for_mode(target_value, mode)
+        if s_prefix != t_prefix:
+            raise ValueError(
+                f"Prefix mismatch: '{s_prefix}' (start) vs '{t_prefix}' (target)."
+            )
+        s_num = _decode_suffix(s_suffix, mode)
+        t_num = _decode_suffix(t_suffix, mode)
+
     raw_delta = t_num - s_num
     if raw_delta < 0:
         raise ValueError("Target code precedes the starting code.")

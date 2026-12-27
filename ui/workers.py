@@ -7,6 +7,7 @@ and bulk database read/write transactions.
 
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from PySide6.QtCore import QThread, Signal
+from core.exporter import stream_entries_export
 from core.sequence_generator import (
     _odometer_next,
     generate_sequence_codes,
@@ -250,171 +251,9 @@ class DatabaseLoadWorker(QThread):
                 self.error.emit(str(exc))
 
 
-def _compute_export_part_path(
-    file_path: str, part_idx: int, compress_gzip: bool, split_max_rows: int
-) -> str:
-    import os
-
-    is_gz = bool(compress_gzip) or file_path.lower().endswith(".gz")
-    if split_max_rows <= 0:
-        if is_gz and not file_path.lower().endswith(".gz"):
-            return f"{file_path}.gz"
-        return file_path
-    base = file_path[:-3] if file_path.lower().endswith(".gz") else file_path
-    stem, ext = os.path.splitext(base)
-    gz_sfx = ".gz" if is_gz else ""
-    return f"{stem}_part_{part_idx:04d}{ext}{gz_sfx}"
-
-
-def _open_export_stream(path: str, fmt: str, compress_gzip: bool):
-    import gzip
-
-    encoding = "utf-8-sig" if fmt == "csv" else "utf-8"
-    if compress_gzip or path.lower().endswith(".gz"):
-        return gzip.open(path, "wt", encoding=encoding, newline="" if fmt == "csv" else None)
-    return open(
-        path,
-        "w",
-        encoding=encoding,
-        newline="" if fmt == "csv" else None,
-        buffering=1024 * 1024,
-    )
-
-
-def _write_export_sha256_manifest(file_path: str, paths: List[str]) -> None:
-    import hashlib
-    import os
-
-    if not paths:
-        return
-    base = file_path[:-3] if file_path.lower().endswith(".gz") else file_path
-    manifest_path = f"{base}.sha256" if len(paths) > 1 else f"{paths[0]}.sha256"
-    with open(manifest_path, "w", encoding="utf-8") as mf:
-        for p in paths:
-            if not os.path.isfile(p):
-                continue
-            h = hashlib.sha256()
-            with open(p, "rb") as rf:
-                while True:
-                    blk = rf.read(65_536)
-                    if not blk:
-                        break
-                    h.update(blk)
-            mf.write(f"{h.hexdigest()}  {os.path.basename(p)}\n")
-
-
-def _stream_entries_export(
-    entries_iter: Iterable[Tuple[int, str, str]],
-    total: int,
-    file_path: str,
-    fmt: str,
-    txt_header_lines: List[str],
-    compress_gzip: bool = False,
-    split_max_rows: int = 0,
-    write_sha256: bool = False,
-    is_cancelled=None,
-    progress_cb=None,
-) -> Tuple[int, str, List[str], bool]:
-    """
-    Shared streaming exporter supporting TXT, CSV, and JSONL with optional gzip compression,
-    fixed-row multi-part splitting, and SHA-256 verification manifests.
-    """
-    import csv
-    import json
-
-    total = max(0, int(total))
-    use_gz = bool(compress_gzip) or file_path.lower().endswith(".gz")
-    max_rows = max(0, int(split_max_rows or 0))
-    step = max(2_000, min(50_000, (total // 100) or 1))
-    dumps = json.dumps
-
-    written = 0
-    part_idx = 1
-    part_rows = 0
-    part_paths: List[str] = []
-    was_cancelled = False
-
-    def _open_new_part():
-        nonlocal part_rows
-        p = _compute_export_part_path(file_path, part_idx, use_gz, max_rows)
-        part_paths.append(p)
-        part_rows = 0
-        fh = _open_export_stream(p, fmt, use_gz)
-        writer = None
-        if fmt == "csv":
-            writer = csv.writer(fh)
-            writer.writerow(["Sequence", "Formatted Expression"])
-        elif fmt == "txt":
-            for hdr_line in txt_header_lines:
-                fh.write(hdr_line + "\n")
-            fh.write("Sequence\tFormatted Expression\n")
-            fh.write("=" * 100 + "\n")
-        return fh, writer
-
-    fh, writer = _open_new_part()
-    buf_rows: List[Tuple[str, str]] = []
-    buf_lines: List[str] = []
-
-    def _flush_buffers():
-        if fmt == "csv" and buf_rows and writer is not None:
-            writer.writerows(buf_rows)
-            buf_rows.clear()
-        elif buf_lines:
-            fh.write("\n".join(buf_lines) + "\n")
-            buf_lines.clear()
-
-    try:
-        for entry_num, seq, expr in entries_iter:
-            if is_cancelled and is_cancelled():
-                was_cancelled = True
-                break
-            if fmt == "csv":
-                buf_rows.append((seq, expr))
-                if len(buf_rows) >= 4096:
-                    _flush_buffers()
-            elif fmt == "jsonl":
-                buf_lines.append(
-                    dumps({"entry": entry_num, "sequence": seq, "expression": expr}, ensure_ascii=False)
-                )
-                if len(buf_lines) >= 4096:
-                    _flush_buffers()
-            else:
-                buf_lines.append(f"{seq}\t{expr}")
-                if len(buf_lines) >= 4096:
-                    _flush_buffers()
-
-            written += 1
-            part_rows += 1
-            if progress_cb and (written % step == 0 or written == total):
-                progress_cb(written, total)
-
-            if max_rows > 0 and part_rows >= max_rows and written < total:
-                if is_cancelled and is_cancelled():
-                    was_cancelled = True
-                    break
-                _flush_buffers()
-                fh.close()
-                part_idx += 1
-                fh, writer = _open_new_part()
-
-        if not was_cancelled:
-            _flush_buffers()
-    finally:
-        try:
-            fh.close()
-        except Exception:
-            pass
-
-    if not was_cancelled and write_sha256:
-        _write_export_sha256_manifest(file_path, part_paths)
-
-    primary_path = part_paths[0] if part_paths else file_path
-    return written, primary_path, part_paths, was_cancelled
-
-
 class BatchExportWorker(QThread):
     """
-    Background worker for streaming large batch exports to CSV, TXT, or JSONL without blocking the GUI.
+    Background worker for streaming large batch exports to CSV, TXT, JSONL, SQL, or HTML without blocking the GUI.
     """
 
     progress = Signal(object, object)  # (written, total)
@@ -457,7 +296,7 @@ class BatchExportWorker(QThread):
             k2 = min(batch_total, self.end_k) if self.end_k is not None else batch_total
             total = max(0, k2 - k1 + 1)
 
-            written, primary_path, _, _ = _stream_entries_export(
+            written, primary_path, _, _ = stream_entries_export(
                 entries_iter=self.db_manager.iter_batch_entries(batch_id, start_k=k1, end_k=k2),
                 total=total,
                 file_path=self.file_path,
@@ -561,7 +400,7 @@ class SeriesExportWorker(QThread):
                 header_lines.append(f"Mantra or Doc Text: {self.mantra}")
             header_lines.append(f"Total Exported Entries: {self.total:,}")
 
-            written, primary_path, _, was_cancelled = _stream_entries_export(
+            written, primary_path, _, was_cancelled = stream_entries_export(
                 entries_iter=self.entries_iter,
                 total=self.total,
                 file_path=self.file_path,

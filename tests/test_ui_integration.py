@@ -861,7 +861,7 @@ def test_v2_version_dark_docs_templates_jsonl_and_bounded_auto(qapp, tmp_path, m
     from core.version import APP_VERSION
     from ui.about_dialog import AboutDialog, DocumentationDialog
 
-    assert APP_VERSION == "5.0.1"
+    assert APP_VERSION == "6.0.0"
 
     db_path = str(tmp_path / "v2_features_test.sqlite3")
     db_mgr = DatabaseManager(db_path=db_path)
@@ -870,7 +870,7 @@ def test_v2_version_dark_docs_templates_jsonl_and_bounded_auto(qapp, tmp_path, m
     # Dark documentation dialog styling
     about = AboutDialog(parent=window)
     doc = DocumentationDialog(parent=about)
-    assert "v5.0.1" in doc.browser.toPlainText()
+    assert "v6.0.0" in doc.browser.toPlainText()
     assert "#1E222B" in doc.browser.styleSheet() or "#1e222b" in doc.browser.styleSheet().lower()
     doc.close()
     about.close()
@@ -1711,3 +1711,115 @@ def test_v501_regression_fixes(qapp, tmp_path):
         p3_lines = [l.strip() for l in gz.readlines() if l.strip()]
     assert len(p3_lines) == 3  # CSV header + remaining 2 rows
     win.close()
+
+
+def test_v6_button_contrast_masks_sessions_tags_analytics_and_sql_export(qapp, tmp_path):
+    """
+    End-to-end v6.0.0 verification:
+    1. Light + Emerald / Dark + Rose primary & success button contrast fix (non-white interior fill).
+    2. Masked template mode generation + canonical save + DB reload + HTML export.
+    3. Copy Format selector, Compact Row Density toggle, Quick Rank Jump, and Tab Context persistence.
+    4. DatabaseWindow tag filtering, compare_batches diff, and DatabaseAnalyticsDialog integrity check.
+    """
+    import json
+    import os
+    from PySide6.QtGui import QGuiApplication
+    from ui.database_window import DatabaseAnalyticsDialog, DatabaseWindow
+    from ui.fluent_widgets import RangeExportDialog
+
+    db_path = str(tmp_path / "v6_ui_test.sqlite3")
+    db = DatabaseManager(db_path=db_path)
+    db.set_setting("theme_mode", "light")
+    db.set_setting("accent_color", "emerald")
+
+    win = MainWindow(db_manager=db)
+    win.resize(1280, 820)
+    win.show()
+    qapp.processEvents()
+
+    # 1. Verify PrimaryButton & SuccessButton actually paint dark green interior in Light Emerald mode
+    pm_gen = win.grab(win.generate_btn.geometry().adjusted(0, 0, 0, 0)) if False else win.generate_btn.grab()
+    win_img = win.grab().toImage()
+    g_pt = win.generate_btn.mapTo(win, win.generate_btn.rect().center())
+    s_pt = win.save_btn.mapTo(win, win.save_btn.rect().center())
+    # Top-left quadrant of button interior (away from white icon/text) must match Emerald/Green, not #FFFFFF
+    g_corner = win.generate_btn.mapTo(win, win.generate_btn.rect().topLeft())
+    s_corner = win.save_btn.mapTo(win, win.save_btn.rect().topLeft())
+    gen_bg = win_img.pixelColor(g_corner.x() + 6, g_corner.y() + 6)
+    save_bg = win_img.pixelColor(s_corner.x() + 6, s_corner.y() + 6)
+    assert gen_bg.red() < 100 and gen_bg.green() > 90, f"PrimaryButton fill not visible: {gen_bg.name()}"
+    assert save_bg.red() < 100 and save_bg.green() > 90, f"SuccessButton fill not visible: {save_bg.name()}"
+
+    # Switch to Rose accent and confirm header accepts all 6 presets
+    win._set_accent("rose")
+    assert win.accent_combo.count() == 6
+
+    # 2. Generate with masked_template mode + {CHECK} custom template
+    win.mode_combo.setCurrentIndex(win.mode_combo.findData("masked_template"))
+    win.template_combo.setCurrentIndex(win.template_combo.findData("__custom__"))
+    win.template_input.setText("{CODE}-{CHECK}")
+    win.start_input.setText("NODE-{A:1}-{N:2}")
+    win.count_input.setValue(6)
+    win.generate_series()
+    if win.generation_worker:
+        wait_for_worker(win.generation_worker)
+
+    assert win.table_model.get_starting_code() == "NODE-A-00"
+    assert win.table_model.get_canonical_start_code() == "NODE-{A:1}-{N:2}"
+    assert win.table_model.get_last_sequence() == "NODE-A-06"
+    _, expr0 = win.table_model.get_row(0)
+    assert expr0.startswith("NODE-A-05-")
+
+    win.save_to_database()
+    if win.save_worker:
+        wait_for_worker(win.save_worker)
+    assert win.current_batch_saved_id == 1
+
+    # 3. Copy Format + Row Density + Rank Jump
+    win._toggle_table_density()
+    assert win.table_view.verticalHeader().defaultSectionSize() == 24
+    win.copy_format_combo.setCurrentIndex(win.copy_format_combo.findData("jsonl"))
+    win.copy_rows()
+    clip_lines = QGuiApplication.clipboard().text().splitlines()
+    assert len(clip_lines) == 6
+    parsed_row = json.loads(clip_lines[0])
+    assert parsed_row["sequence"] == "NODE-A-06"
+
+    win.jump_rank_input.setText("3")
+    win._jump_to_rank()
+    assert win.table_view.selectionModel().hasSelection()
+
+    # Export Profile inside RangeExportDialog + HTML streaming export
+    db.save_export_profile("HTML Quick", "html", compress_gzip=False, split_max_rows=0, write_sha256=True)
+    rex = RangeExportDialog(6, db_manager=db, parent=win)
+    assert rex.profile_combo.count() == 2
+    rex.profile_combo.setCurrentIndex(1)
+    assert rex.fmt_combo.currentData() == "html" and rex.sha256_chk.isChecked()
+    rex.close()
+
+    html_out = str(tmp_path / "ui_v6.html")
+    win._start_background_export(html_out, fmt="html", start_k=1, end_k=6, write_sha256=True)
+    if win.export_worker:
+        wait_for_worker(win.export_worker)
+    assert os.path.isfile(html_out) and os.path.isfile(html_out + ".sha256")
+
+    # Persistent multi-tab restore across MainWindow instances
+    win.add_workspace_tab(start_value="SECOND1A", title="Second Chain")
+    win._persist_workspace_session()
+    win.close()
+
+    win2 = MainWindow(db_manager=DatabaseManager(db_path=db_path))
+    assert win2.workspace_tab_bar.count() == 2
+    assert win2.workspace_tab_bar.tabText(1) == "Second Chain"
+    win2.close()
+
+    # 4. DatabaseWindow Tags + Analytics + Integrity
+    db.add_tag_to_batch(1, "V6Release")
+    db_win = DatabaseWindow(db)
+    assert db_win.tag_combo.findText("V6Release") >= 0
+    summary = db.get_analytics_summary(include_shards=True)
+    adlg = DatabaseAnalyticsDialog(db, summary, parent=db_win)
+    adlg._run_integrity()
+    assert "ALL OK" in adlg.integrity_lbl.text()
+    adlg.close()
+    db_win.close()

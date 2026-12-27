@@ -7,13 +7,9 @@ Main Entry Point.
 
 import os
 import sys
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QApplication
 
+from cli.runner import run_cli, should_run_cli
 from core.version import APP_NAME, APP_USER_MODEL_ID
-from database.database_manager import DatabaseManager
-from ui.main_window import MainWindow
 
 
 def get_asset_path(filename: str) -> str:
@@ -29,6 +25,17 @@ def get_asset_path(filename: str) -> str:
 
 
 def main():
+    # Headless CLI & automation path: runs without importing Qt widgets or requiring a display server
+    if should_run_cli(sys.argv[1:]):
+        sys.exit(run_cli(sys.argv[1:]))
+
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QIcon
+    from PySide6.QtWidgets import QApplication
+
+    from database.database_manager import DatabaseManager
+    from ui.main_window import MainWindow
+
     # Register consistent Windows AppUserModelID matching our Start Menu & Desktop
     # shortcut AppUserModelID so Windows 11 taskbar grouping and icon lookup stay reliable.
     if sys.platform == "win32":

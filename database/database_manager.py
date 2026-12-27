@@ -245,6 +245,54 @@ class DatabaseManager:
                 """
             )
 
+            # Table 8: workspace_sessions (v6.0.0 Persistent multi-tab generator sessions)
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS workspace_sessions (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    tabs_json TEXT NOT NULL DEFAULT '[]',
+                    active_index INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+
+            # Table 9 & 10: batch_tags & batch_tag_links (v6.0.0 Batch grouping & filtering)
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS batch_tags (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT UNIQUE NOT NULL,
+                    color_hex TEXT NOT NULL DEFAULT '#0078D4',
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS batch_tag_links (
+                    batch_id INTEGER NOT NULL REFERENCES generation_batches(id) ON DELETE CASCADE,
+                    tag_id INTEGER NOT NULL REFERENCES batch_tags(id) ON DELETE CASCADE,
+                    PRIMARY KEY (batch_id, tag_id)
+                )
+                """
+            )
+
+            # Table 11: export_profiles (v6.0.0 Saved streaming export configurations)
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS export_profiles (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT UNIQUE NOT NULL,
+                    fmt TEXT NOT NULL,
+                    compress_gzip INTEGER NOT NULL DEFAULT 0,
+                    split_max_rows INTEGER NOT NULL DEFAULT 0,
+                    write_sha256 INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+
             # Performance indexes
             cursor.execute(
                 "CREATE INDEX IF NOT EXISTS idx_entries_batch_id ON generated_entries(batch_id);"
@@ -486,6 +534,7 @@ class DatabaseManager:
     def _build_batch_filter_clause(
         search_term: Optional[str] = None,
         starting_code_filter: Optional[str] = None,
+        tag_filter: Optional[str] = None,
     ) -> Tuple[str, List[Any]]:
         """
         Build reusable SQL WHERE clause and parameter bindings for batch queries.
@@ -496,6 +545,14 @@ class DatabaseManager:
         if starting_code_filter and starting_code_filter.strip() and starting_code_filter != "All":
             clause += " AND b.starting_code = ?"
             params.append(starting_code_filter.strip())
+
+        if tag_filter and tag_filter.strip() and tag_filter != "All Tags":
+            clause += (
+                " AND EXISTS (SELECT 1 FROM batch_tag_links btl "
+                "JOIN batch_tags bt ON btl.tag_id = bt.id "
+                "WHERE btl.batch_id = b.id AND bt.name = ?)"
+            )
+            params.append(tag_filter.strip())
 
         if search_term and search_term.strip():
             raw = search_term.strip()
@@ -515,11 +572,14 @@ class DatabaseManager:
         sort_by: str = "date_desc",
         limit: Optional[int] = None,
         offset: int = 0,
+        tag_filter: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """
-        Retrieve batches with optional search, filter, sorting, and pagination criteria.
+        Retrieve batches with optional search, filter, sorting, tag filter, and pagination criteria.
         """
-        where_clause, params = self._build_batch_filter_clause(search_term, starting_code_filter)
+        where_clause, params = self._build_batch_filter_clause(
+            search_term, starting_code_filter, tag_filter=tag_filter
+        )
         query = (
             "SELECT b.id, b.created_at, b.starting_code, b.requested_entries, b.first_sequence, b.last_sequence, "
             "COALESCE(NULLIF(b.mantra_text, ''), m.text, '') AS mantra_text, "
@@ -559,18 +619,25 @@ class DatabaseManager:
         self,
         search_term: Optional[str] = None,
         starting_code_filter: Optional[str] = None,
+        tag_filter: Optional[str] = None,
     ) -> int:
         """
         Return total number of saved batches matching the given filter criteria.
         """
-        if not search_term and (not starting_code_filter or starting_code_filter == "All"):
+        if (
+            not search_term
+            and (not starting_code_filter or starting_code_filter == "All")
+            and (not tag_filter or tag_filter == "All Tags")
+        ):
             with self.connection_scope() as conn:
                 cursor = conn.cursor()
                 cursor.execute("SELECT COUNT(*) FROM generation_batches;")
                 row = cursor.fetchone()
                 return int(row[0]) if row else 0
 
-        where_clause, params = self._build_batch_filter_clause(search_term, starting_code_filter)
+        where_clause, params = self._build_batch_filter_clause(
+            search_term, starting_code_filter, tag_filter=tag_filter
+        )
         query = (
             "SELECT COUNT(*) FROM generation_batches b "
             "LEFT JOIN mantras m ON b.mantra_id = m.id" + where_clause
@@ -772,6 +839,7 @@ class DatabaseManager:
         batch_id: int,
         start_k: int = 1,
         end_k: Optional[int] = None,
+        template: Optional[str] = None,
     ) -> Generator[Tuple[int, str, str], None, None]:
         """
         Stream (entry_number, sequence_code, formatted_expression) lazily for a batch
@@ -805,7 +873,7 @@ class DatabaseManager:
             start_code = batch["starting_code"]
             for k in range(k_start, k_end + 1):
                 curr_code, _, expr = lookup_code_at_offset(
-                    start_code, k, mode=mode, stride=stride, mantra=mantra
+                    start_code, k, template=template, mode=mode, stride=stride, mantra=mantra
                 )
                 yield k, curr_code, expr
             return
@@ -819,7 +887,7 @@ class DatabaseManager:
         for k in range(k_start, k_end + 1):
             _odometer_next(buf)
             curr_code = f"{prefix}{buf.decode('ascii')}"
-            expr = format_expression(prev_code, entry_index=k, stride=stride, mantra=mantra)
+            expr = format_expression(prev_code, template=template, entry_index=k, stride=stride, mantra=mantra)
             yield k, curr_code, expr
             prev_code = curr_code
 
@@ -1875,4 +1943,282 @@ class DatabaseManager:
             "math_errors": math_errors,
             "chain_breaks": chain_breaks,
             "is_clean": (len(math_errors) == 0 and len(chain_breaks) == 0),
+        }
+
+    # =========================================================================
+    # v6.0.0 Persistent Sessions, Batch Tags, Export Profiles & Analytics
+    # =========================================================================
+
+    def save_workspace_session(self, tabs: List[Dict[str, Any]], active_index: int = 0) -> None:
+        import json
+
+        cleaned_tabs: List[Dict[str, Any]] = []
+        for idx, st in enumerate(tabs or []):
+            if not isinstance(st, dict):
+                continue
+            cleaned_tabs.append(
+                {
+                    "title": str(st.get("title") or f"Workspace {idx + 1}")[:48],
+                    "start": str(st.get("start") or "A1JAVRIP"),
+                    "count": str(st.get("count", 1000)),
+                    "count_disp": str(st.get("count_disp") or ""),
+                    "mode": str(st.get("mode") or "alpha_bijective"),
+                    "stride": max(1, int(st.get("stride") or 1)),
+                    "mantra": str(st.get("mantra") or ""),
+                    "template": str(st.get("template") or ""),
+                    "saved_id": st.get("saved_id"),
+                    "filter_text": str(st.get("filter_text") or ""),
+                }
+            )
+        payload = json.dumps(cleaned_tabs)
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self.connection_scope() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                """
+                INSERT INTO workspace_sessions (id, tabs_json, active_index, updated_at)
+                VALUES (1, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    tabs_json = excluded.tabs_json,
+                    active_index = excluded.active_index,
+                    updated_at = excluded.updated_at
+                """,
+                (payload, max(0, int(active_index)), now_str),
+            )
+            conn.commit()
+
+    def load_workspace_session(self) -> Tuple[List[Dict[str, Any]], int]:
+        import json
+
+        with self.connection_scope() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT tabs_json, active_index FROM workspace_sessions WHERE id = 1;")
+            row = cur.fetchone()
+            if not row:
+                return [], 0
+            raw_json = row["tabs_json"]
+            active_idx = max(0, int(row["active_index"] or 0))
+        try:
+            parsed = json.loads(raw_json)
+            if not isinstance(parsed, list):
+                return [], 0
+            valid_tabs = [t for t in parsed if isinstance(t, dict) and t.get("start")]
+            if not valid_tabs:
+                return [], 0
+            return valid_tabs, min(active_idx, len(valid_tabs) - 1)
+        except Exception:
+            return [], 0
+
+    def add_tag_to_batch(
+        self, batch_id: int, tag_name: str, color_hex: str = "#0078D4"
+    ) -> int:
+        cleaned = str(tag_name or "").strip()[:48]
+        if not cleaned:
+            raise ValueError("Tag name cannot be empty.")
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self.connection_scope() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                "INSERT OR IGNORE INTO batch_tags (name, color_hex, created_at) VALUES (?, ?, ?)",
+                (cleaned, color_hex or "#0078D4", now_str),
+            )
+            cur.execute("SELECT id FROM batch_tags WHERE name = ?", (cleaned,))
+            tag_id = int(cur.fetchone()["id"])
+            cur.execute(
+                "INSERT OR IGNORE INTO batch_tag_links (batch_id, tag_id) VALUES (?, ?)",
+                (int(batch_id), tag_id),
+            )
+            conn.commit()
+            return tag_id
+
+    def remove_tag_from_batch(self, batch_id: int, tag_name: str) -> bool:
+        cleaned = str(tag_name or "").strip()
+        with self.connection_scope() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT id FROM batch_tags WHERE name = ?", (cleaned,))
+            row = cur.fetchone()
+            if not row:
+                return False
+            cur.execute(
+                "DELETE FROM batch_tag_links WHERE batch_id = ? AND tag_id = ?",
+                (int(batch_id), int(row["id"])),
+            )
+            changed = cur.rowcount > 0
+            conn.commit()
+            return changed
+
+    def get_batch_tags(self, batch_id: int) -> List[Dict[str, str]]:
+        with self.connection_scope() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                """
+                SELECT bt.id, bt.name, bt.color_hex
+                FROM batch_tags bt
+                JOIN batch_tag_links btl ON bt.id = btl.tag_id
+                WHERE btl.batch_id = ?
+                ORDER BY bt.name ASC
+                """,
+                (int(batch_id),),
+            )
+            return [dict(r) for r in cur.fetchall()]
+
+    def list_all_tags(self) -> List[Dict[str, Any]]:
+        with self.connection_scope() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                """
+                SELECT bt.id, bt.name, bt.color_hex, COUNT(btl.batch_id) AS batch_count
+                FROM batch_tags bt
+                LEFT JOIN batch_tag_links btl ON bt.id = btl.tag_id
+                GROUP BY bt.id
+                ORDER BY batch_count DESC, bt.name ASC
+                """
+            )
+            return [dict(r) for r in cur.fetchall()]
+
+    def save_export_profile(
+        self,
+        name: str,
+        fmt: str,
+        compress_gzip: bool = False,
+        split_max_rows: int = 0,
+        write_sha256: bool = False,
+    ) -> int:
+        cleaned = str(name or "").strip()[:64]
+        if not cleaned:
+            raise ValueError("Export profile name cannot be empty.")
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self.connection_scope() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                """
+                INSERT INTO export_profiles (name, fmt, compress_gzip, split_max_rows, write_sha256, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(name) DO UPDATE SET
+                    fmt = excluded.fmt,
+                    compress_gzip = excluded.compress_gzip,
+                    split_max_rows = excluded.split_max_rows,
+                    write_sha256 = excluded.write_sha256
+                """,
+                (
+                    cleaned,
+                    str(fmt or "csv").lower(),
+                    1 if compress_gzip else 0,
+                    max(0, int(split_max_rows or 0)),
+                    1 if write_sha256 else 0,
+                    now_str,
+                ),
+            )
+            conn.commit()
+            cur.execute("SELECT id FROM export_profiles WHERE name = ?", (cleaned,))
+            return int(cur.fetchone()["id"])
+
+    def get_export_profiles(self) -> List[Dict[str, Any]]:
+        with self.connection_scope() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT * FROM export_profiles ORDER BY name ASC;")
+            rows = []
+            for r in cur.fetchall():
+                d = dict(r)
+                d["compress_gzip"] = bool(d.get("compress_gzip"))
+                d["write_sha256"] = bool(d.get("write_sha256"))
+                rows.append(d)
+            return rows
+
+    def delete_export_profile(self, profile_id: int) -> bool:
+        with self.connection_scope() as conn:
+            cur = conn.cursor()
+            cur.execute("DELETE FROM export_profiles WHERE id = ?", (int(profile_id),))
+            conn.commit()
+            return cur.rowcount > 0
+
+    def get_analytics_summary(self, include_shards: bool = True) -> Dict[str, Any]:
+        """
+        Compute aggregated mode breakdown, batch/entry totals, and total disk footprint
+        across Active DB and archived shard files.
+        """
+        sources: List[str] = [self.db_path]
+        shards = self.get_shards() if (include_shards and not self.is_shard) else []
+        for s in shards:
+            if s.get("exists") and os.path.isfile(s["resolved_path"]):
+                sources.append(s["resolved_path"])
+
+        mode_breakdown: Dict[str, Dict[str, int]] = {}
+        total_batches = 0
+        total_entries = 0
+        disk_bytes = 0
+
+        for path in sources:
+            if os.path.isfile(path):
+                disk_bytes += os.path.getsize(path)
+            mgr = self if path == self.db_path else DatabaseManager(db_path=path, is_shard=True)
+            with mgr.connection_scope() as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    "SELECT COALESCE(progression_mode, 'alpha_bijective') AS mode, requested_entries FROM generation_batches;"
+                )
+                for row in cur.fetchall():
+                    mode_k = row["mode"]
+                    cnt = _decode_db_count(row["requested_entries"])
+                    bucket = mode_breakdown.setdefault(mode_k, {"batches": 0, "entries": 0})
+                    bucket["batches"] += 1
+                    bucket["entries"] += cnt
+                    total_batches += 1
+                    total_entries += cnt
+
+        return {
+            "total_batches": total_batches,
+            "total_entries": total_entries,
+            "disk_bytes": disk_bytes,
+            "shard_count": len(shards),
+            "mode_breakdown": mode_breakdown,
+        }
+
+    def compare_batches(self, batch_id_a: int, batch_id_b: int) -> Dict[str, Any]:
+        """
+        Side-by-side comparison between two saved batches showing mode/stride/mantra
+        differences, entry delta, and whether Batch A chains seamlessly into Batch B.
+        """
+        ba = self.get_batch_by_id(batch_id_a)
+        bb = self.get_batch_by_id(batch_id_b)
+        if not ba or not bb:
+            raise ValueError("Both batch IDs must exist in the active database to compare.")
+        chain_a_to_b = ba["last_sequence"] == bb["starting_code"]
+        chain_b_to_a = bb["last_sequence"] == ba["starting_code"]
+        return {
+            "batch_a": ba,
+            "batch_b": bb,
+            "same_mode": (ba.get("progression_mode") == bb.get("progression_mode")),
+            "same_stride": (int(ba.get("stride") or 1) == int(bb.get("stride") or 1)),
+            "same_mantra": ((ba.get("mantra_text") or "") == (bb.get("mantra_text") or "")),
+            "entry_delta": int(bb["requested_entries"]) - int(ba["requested_entries"]),
+            "chain_a_to_b": chain_a_to_b,
+            "chain_b_to_a": chain_b_to_a,
+        }
+
+    def run_integrity_check(self) -> Dict[str, Any]:
+        with self.connection_scope() as conn:
+            row = conn.execute("PRAGMA integrity_check;").fetchone()
+            active_res = str(row[0]) if row else "unknown"
+        shards = self.get_shards() if not self.is_shard else []
+        shard_results: List[Dict[str, Any]] = []
+        for s in shards:
+            path = s.get("resolved_path", "")
+            ok = False
+            msg = "Missing shard file"
+            if path and os.path.isfile(path):
+                try:
+                    sub = DatabaseManager(db_path=path, is_shard=True)
+                    with sub.connection_scope() as sc:
+                        sr = sc.execute("PRAGMA integrity_check;").fetchone()
+                        msg = str(sr[0]) if sr else "unknown"
+                        ok = (msg.lower() == "ok")
+                except Exception as exc:
+                    msg = str(exc)
+            shard_results.append({"filename": s.get("chunk_filename", ""), "ok": ok, "status": msg})
+        return {
+            "active_ok": (active_res.lower() == "ok"),
+            "active_status": active_res,
+            "shards": shard_results,
+            "all_ok": (active_res.lower() == "ok") and all(sr["ok"] for sr in shard_results),
         }

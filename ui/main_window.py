@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -59,6 +60,7 @@ from core.sequence_generator import (
     MAX_ENTRIES_LIMIT,
     PROGRESSION_MODES,
     format_scale_label,
+    lookup_code_at_offset,
     parse_large_count,
     split_code_for_mode,
     split_start_code,
@@ -134,6 +136,10 @@ class MainWindow(QMainWindow):
         self.current_theme: str = saved_theme if saved_theme in ("dark", "light", "system") else "dark"
         saved_accent = self.db_manager.get_setting("accent_color", default=DEFAULT_ACCENT)
         self.current_accent: str = resolve_accent_key(saved_accent)
+        self.compact_density: bool = (
+            self.db_manager.get_setting("table_density", default="comfortable") == "compact"
+        )
+        self._pending_source_start: Optional[str] = None
         self.current_batch_saved_id: Optional[int] = None
         self.generation_worker: Optional[GenerationWorker] = None
         self.save_worker: Optional[DatabaseSaveWorker] = None
@@ -224,6 +230,7 @@ class MainWindow(QMainWindow):
         self._init_ui()
         self.toast_manager = ToastManager(self)
         self._init_tray_icon()
+        self._restore_workspace_session()
         self._sync_theme_controls(self.current_theme, self.current_accent)
         self._set_theme(self.current_theme, persist=False)
         self._update_preview()
@@ -359,10 +366,9 @@ class MainWindow(QMainWindow):
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
 
         page = QWidget()
-        page.setStyleSheet("background: transparent;")
+        page.setObjectName("WorkspaceScrollContent")
         layout = QVBoxLayout(page)
         layout.setContentsMargins(20, 10, 20, 12)
         layout.setSpacing(10)
@@ -376,6 +382,8 @@ class MainWindow(QMainWindow):
         self.workspace_tab_bar.addTab("Workspace 1")
         self.workspace_tab_bar.currentChanged.connect(self._on_workspace_tab_changed)
         self.workspace_tab_bar.tabCloseRequested.connect(self._close_workspace_tab)
+        self.workspace_tab_bar.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.workspace_tab_bar.customContextMenuRequested.connect(self._on_workspace_tab_context_menu)
         tabs_row.addWidget(self.workspace_tab_bar)
 
         self.add_tab_btn = QPushButton("+ New Tab")
@@ -827,7 +835,25 @@ class MainWindow(QMainWindow):
         self.table_filter_input.setPlaceholderText("Filter displayed rows by sequence, text, or regex (e.g. ^A1JAV.*Z$)...")
         self.table_filter_input.setClearButtonEnabled(True)
         self.table_filter_input.textChanged.connect(self.table_model.set_display_filter)
-        filter_row.addWidget(self.table_filter_input, stretch=1)
+        filter_row.addWidget(self.table_filter_input, stretch=2)
+
+        self.jump_rank_input = QLineEdit()
+        self.jump_rank_input.setPlaceholderText("Jump #K (e.g. 12, 10K)")
+        self.jump_rank_input.setFixedWidth(138)
+        self.jump_rank_input.returnPressed.connect(self._jump_to_rank)
+        filter_row.addWidget(self.jump_rank_input)
+
+        self.jump_rank_btn = QPushButton("Jump")
+        self.jump_rank_btn.setObjectName("PresetChipBtn")
+        self.jump_rank_btn.clicked.connect(self._jump_to_rank)
+        filter_row.addWidget(self.jump_rank_btn)
+
+        self.density_toggle_btn = QPushButton("Compact Rows" if not self.compact_density else "Comfort Rows")
+        self.density_toggle_btn.setObjectName("PresetChipBtn")
+        self.density_toggle_btn.setToolTip("Toggle spreadsheet row density (Compact 24px / Comfortable 32px)")
+        self.density_toggle_btn.clicked.connect(self._toggle_table_density)
+        filter_row.addWidget(self.density_toggle_btn)
+
         results_card.body_layout.addLayout(filter_row)
 
         self.table_view = QTableView()
@@ -839,7 +865,8 @@ class MainWindow(QMainWindow):
         self.table_view.setAlternatingRowColors(False)
         self.table_view.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
         self.table_view.setSelectionMode(QTableView.SelectionMode.ExtendedSelection)
-        self.table_view.verticalHeader().setDefaultSectionSize(32)
+        self.table_view.verticalHeader().setMinimumSectionSize(22)
+        self.table_view.verticalHeader().setDefaultSectionSize(24 if self.compact_density else 32)
         self.table_view.verticalHeader().setVisible(True)
 
         header = self.table_view.horizontalHeader()
@@ -854,6 +881,14 @@ class MainWindow(QMainWindow):
         # Card Footer Export Bar (uncluttered, zero title truncation)
         export_bar = QHBoxLayout()
         export_bar.setSpacing(8)
+
+        self.copy_format_combo = QComboBox()
+        self.copy_format_combo.addItem("Copy: TSV", "tsv")
+        self.copy_format_combo.addItem("Copy: Codes", "codes")
+        self.copy_format_combo.addItem("Copy: JSONL", "jsonl")
+        self.copy_format_combo.setMinimumHeight(34)
+        self.copy_format_combo.setToolTip("Select clipboard format for Copy Displayed Rows")
+        export_bar.addWidget(self.copy_format_combo)
 
         self.copy_btn = QPushButton("Copy Displayed Rows")
         self.copy_btn.setMinimumHeight(34)
@@ -1630,6 +1665,17 @@ class MainWindow(QMainWindow):
         mode = str(self.mode_combo.itemData(index) or "alpha_bijective")
         self.current_progression_mode = mode
         self.db_manager.set_setting("progression_mode", mode)
+        if hasattr(self, "start_input"):
+            if mode == "masked_template":
+                self.start_input.setPlaceholderText("Mask e.g. NODE-{A:2}-{N:4} or LOT-{H:3}-{X:2}")
+            elif mode == "custom_alphabet":
+                self.start_input.setPlaceholderText("e.g. DEV-08 or CODE|CUSTOM_ALPHABET")
+            elif mode == "numeric_padded":
+                self.start_input.setPlaceholderText("e.g. SER0001")
+            elif mode == "alphanum_base36":
+                self.start_input.setPlaceholderText("e.g. A1Z9")
+            else:
+                self.start_input.setPlaceholderText("e.g. A1JAVRIP")
         self.table_model.set_format_context(
             template=None if self.current_expression_template == DEFAULT_EXPRESSION_TEMPLATE else self.current_expression_template,
             mantra=self.mantra_input.text().strip(),
@@ -1832,6 +1878,137 @@ class MainWindow(QMainWindow):
         self._active_tab_idx = new_cur
         self.workspace_tab_bar.setCurrentIndex(new_cur)
         self.workspace_tab_bar.blockSignals(False)
+        self._persist_workspace_session()
+
+    def _on_workspace_tab_context_menu(self, pos) -> None:
+        tab_idx = self.workspace_tab_bar.tabAt(pos)
+        if tab_idx < 0:
+            return
+        menu = QMenu(self)
+        act_rename = menu.addAction("Rename Tab...")
+        act_dup = menu.addAction("Duplicate Tab")
+        act_close_others = menu.addAction("Close Other Tabs")
+        act_close_others.setEnabled(self.workspace_tab_bar.count() > 1)
+        chosen = menu.exec(self.workspace_tab_bar.mapToGlobal(pos))
+        if chosen == act_rename:
+            old_title = self.workspace_tab_bar.tabText(tab_idx)
+            new_title, ok = QInputDialog.getText(self, "Rename Workspace Tab", "Tab title:", text=old_title)
+            if ok and new_title.strip():
+                cleaned = new_title.strip()[:48]
+                self.workspace_tab_bar.setTabText(tab_idx, cleaned)
+                if 0 <= tab_idx < len(self._tab_states):
+                    self._tab_states[tab_idx]["title"] = cleaned
+                self._persist_workspace_session()
+        elif chosen == act_dup:
+            self._capture_active_tab_state()
+            src = dict(self._tab_states[tab_idx])
+            new_idx = self.add_workspace_tab(start_value=src.get("start", "A1JAVRIP"), title=f"{src.get('title', 'Tab')} Copy")
+            self._tab_states[new_idx].update({k: v for k, v in src.items() if k not in ("title", "codes", "saved_id")})
+            self._restore_tab_state(self._tab_states[new_idx])
+            self._persist_workspace_session()
+        elif chosen == act_close_others:
+            self._capture_active_tab_state()
+            keeper = self._tab_states[tab_idx]
+            self._tab_states = [keeper]
+            self.workspace_tab_bar.blockSignals(True)
+            while self.workspace_tab_bar.count() > 1:
+                self.workspace_tab_bar.removeTab(1 if tab_idx == 0 else 0)
+            self.workspace_tab_bar.setTabText(0, keeper.get("title", "Workspace 1"))
+            self._active_tab_idx = 0
+            self.workspace_tab_bar.setCurrentIndex(0)
+            self.workspace_tab_bar.blockSignals(False)
+            self._restore_tab_state(keeper)
+            self._persist_workspace_session()
+
+    def _persist_workspace_session(self) -> None:
+        try:
+            self._capture_active_tab_state()
+            self.db_manager.save_workspace_session(self._tab_states, self._active_tab_idx)
+        except Exception:
+            pass
+
+    def _restore_workspace_session(self) -> None:
+        try:
+            tabs, active_idx = self.db_manager.load_workspace_session()
+            if not tabs or not hasattr(self, "workspace_tab_bar"):
+                return
+            self._tab_states = []
+            self.workspace_tab_bar.blockSignals(True)
+            while self.workspace_tab_bar.count() > 0:
+                self.workspace_tab_bar.removeTab(0)
+            for t in tabs:
+                title = str(t.get("title") or f"Workspace {len(self._tab_states) + 1}")
+                st = {
+                    "title": title,
+                    "start": t.get("start", "A1JAVRIP"),
+                    "count": t.get("count", 1000),
+                    "count_disp": t.get("count_disp", ""),
+                    "mode": t.get("mode", "alpha_bijective"),
+                    "stride": max(1, int(t.get("stride", 1))),
+                    "mantra": t.get("mantra", ""),
+                    "template": t.get("template") or DEFAULT_EXPRESSION_TEMPLATE,
+                    "codes": [],
+                    "saved_id": t.get("saved_id"),
+                    "filter_text": t.get("filter_text", ""),
+                }
+                self._tab_states.append(st)
+                self.workspace_tab_bar.addTab(title)
+            self._active_tab_idx = max(0, min(active_idx, len(self._tab_states) - 1))
+            self.workspace_tab_bar.setCurrentIndex(self._active_tab_idx)
+            self.workspace_tab_bar.blockSignals(False)
+            self._restore_tab_state(self._tab_states[self._active_tab_idx])
+        except Exception:
+            pass
+
+    def _toggle_table_density(self) -> None:
+        self.compact_density = not self.compact_density
+        row_h = 24 if self.compact_density else 32
+        self.table_view.verticalHeader().setDefaultSectionSize(row_h)
+        self.density_toggle_btn.setText("Comfort Rows" if self.compact_density else "Compact Rows")
+        self.db_manager.set_setting("table_density", "compact" if self.compact_density else "comfortable")
+
+    def _jump_to_rank(self) -> None:
+        total = self.table_model.totalRowCount()
+        if total <= 0:
+            self.show_toast("Empty Table", "Generate a series first to jump to a rank.", level="warning")
+            return
+        raw = self.jump_rank_input.text().strip()
+        if not raw:
+            return
+        try:
+            k = parse_large_count(raw)
+        except Exception as exc:
+            self.show_toast("Invalid Rank", str(exc), level="warning")
+            return
+        if k < 1 or k > total:
+            self.show_toast("Out of Range", f"Rank must be between 1 and {format_scale_label(total)}.", level="warning")
+            return
+        start_row = total - self.table_model.MAX_DISPLAY_ROWS + 1
+        if k >= max(1, start_row) and not self.table_filter_input.text().strip():
+            vis_row = total - k
+            idx = self.table_model.index(vis_row, 0)
+            self.table_view.selectRow(vis_row)
+            self.table_view.scrollTo(idx)
+            seq, _ = self.table_model.get_row(vis_row)
+            self.show_toast(f"Jumped to #{k:,}", seq, level="info", duration_ms=2200)
+            return
+        src = self.table_model.get_canonical_start_code() or self.start_input.text().strip()
+        tmpl = None if self.current_expression_template == DEFAULT_EXPRESSION_TEMPLATE else self.current_expression_template
+        seq, _, expr = lookup_code_at_offset(
+            src,
+            k,
+            template=tmpl,
+            mode=self.current_progression_mode,
+            stride=self.current_stride,
+            mantra=self.mantra_input.text().strip(),
+        )
+        QGuiApplication.clipboard().setText(f"{seq}\t{expr}")
+        self.show_toast(
+            f"Rank #{format_scale_label(k)} Peek",
+            f"{seq} (copied to clipboard)",
+            level="info",
+            duration_ms=3200,
+        )
 
     def _check_startup_checkpoint(self, ckpt: Optional[Dict[str, Any]]) -> None:
         if not hasattr(self, "checkpoint_banner"):
@@ -2007,7 +2184,7 @@ class MainWindow(QMainWindow):
 
         try:
             prefix, suffix = split_code_for_mode(val, self.current_progression_mode)
-            normalized_code = f"{prefix}{suffix}"
+            normalized_code = suffix if self.current_progression_mode == "masked_template" else f"{prefix}{suffix}"
             tmpl = (
                 None
                 if self.current_expression_template == DEFAULT_EXPRESSION_TEMPLATE
@@ -2077,6 +2254,7 @@ class MainWindow(QMainWindow):
         self.progress_bar.setRange(0, 1000)
         self.progress_bar.setValue(0)
         self._gen_started_at = time.perf_counter()
+        self._pending_source_start = start_val
 
         self.generation_worker = GenerationWorker(
             start_val,
@@ -2137,7 +2315,7 @@ class MainWindow(QMainWindow):
         self.cancel_worker_btn.setVisible(False)
 
         elapsed = max(0.001, time.perf_counter() - self._gen_started_at) if self._gen_started_at else 0.001
-        self.table_model.set_codes(codes)
+        self.table_model.set_codes(codes, source_start=getattr(self, "_pending_source_start", None))
         total_count = self.table_model.totalRowCount()
         displayed_count = self.table_model.rowCount()
         elapsed_ms = max(1, int(elapsed * 1000))
@@ -2208,7 +2386,7 @@ class MainWindow(QMainWindow):
                 )
             return
 
-        starting_code = self.table_model.get_starting_code()
+        starting_code = self.table_model.get_canonical_start_code()
         first_sequence = self.table_model.get_first_sequence()
         last_sequence = self.table_model.get_last_sequence()
         mantra_text = self.mantra_input.text().strip()
@@ -2757,6 +2935,7 @@ class MainWindow(QMainWindow):
         self._shutdown_timer_active = False
         self._shutdown_sequence_active = False
         self._persist_count_input()
+        self._persist_workspace_session()
         if self.is_auto_running:
             self.stop_auto()
         if self.hydration_worker and self.hydration_worker.isRunning():
@@ -3269,17 +3448,18 @@ class MainWindow(QMainWindow):
             return
 
         selected = self.table_view.selectionModel().selectedIndexes()
-        text = self.table_model.get_tsv_for_selection(selected)
+        fmt = str(self.copy_format_combo.currentData() or "tsv") if hasattr(self, "copy_format_combo") else "tsv"
+        text = self.table_model.format_clipboard_rows(selected, copy_fmt=fmt)
         if not text:
             self.show_toast("Nothing to Copy", "No rows available to copy.", level="warning")
             return
 
         QGuiApplication.clipboard().setText(text)
         copied_rows = len(text.splitlines())
-        self.results_badge.setText(f"Copied {copied_rows:,} rows")
+        self.results_badge.setText(f"Copied {copied_rows:,} rows ({fmt.upper()})")
         self.show_toast(
             "Copied to Clipboard",
-            f"Copied {copied_rows:,} row(s) as tab-separated values.",
+            f"Copied {copied_rows:,} row(s) as {fmt.upper()}.",
             level="success",
             duration_ms=2800,
         )
@@ -3370,7 +3550,12 @@ class MainWindow(QMainWindow):
         if total == 0:
             self.show_toast("Nothing to Export", "Generate a series first.", level="warning")
             return
-        dlg = RangeExportDialog(total, formats=("txt", "csv", "jsonl"), parent=self)
+        dlg = RangeExportDialog(
+            total,
+            formats=("txt", "csv", "jsonl", "sql", "html"),
+            db_manager=self.db_manager,
+            parent=self,
+        )
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         fmt = dlg.selected_format
@@ -3379,6 +3564,8 @@ class MainWindow(QMainWindow):
             "txt": ("Text Files (*.txt *.txt.gz);;All Files (*.*)", "Export Range to TXT"),
             "csv": ("CSV Files (*.csv *.csv.gz);;All Files (*.*)", "Export Range to CSV"),
             "jsonl": ("JSON Lines (*.jsonl *.jsonl.gz);;All Files (*.*)", "Export Range to JSONL"),
+            "sql": ("SQL Script (*.sql *.sql.gz);;All Files (*.*)", "Export Range to SQL"),
+            "html": ("HTML Report (*.html *.html.gz);;All Files (*.*)", "Export Range to HTML"),
         }
         filter_str, title = ext_map.get(fmt, ("All Files (*.*)", "Export Range"))
         start_val = self.table_model.get_starting_code() or "series"

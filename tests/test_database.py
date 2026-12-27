@@ -545,3 +545,62 @@ def test_find_matching_batch_respects_mode_and_stride(temp_db):
     )
 
 
+def test_v6_sessions_tags_analytics_diff_and_corrupt_session_fallback(tmp_path):
+    """
+    Verify v6.0.0 schema additions:
+    - Persistent workspace sessions + corrupt JSON fallback (Review Focus #4)
+    - Batch tagging + tag filter on get_batches / get_batches_count
+    - Export profiles save/list/delete
+    - Analytics breakdown, side-by-side compare_batches, and run_integrity_check
+    """
+    db_path = str(tmp_path / "v6_features.sqlite3")
+    db = DatabaseManager(db_path=db_path)
+
+    # 1. Persistent workspace session round-trip
+    tabs = [
+        {"title": "Chain A", "start": "NODE-{A:1}-{N:2}", "count": 25, "mode": "masked_template", "stride": 1},
+        {"title": "Chain B", "start": "SER0001", "count": 50, "mode": "numeric_padded", "stride": 2},
+    ]
+    db.save_workspace_session(tabs, active_index=1)
+    loaded_tabs, active_idx = db.load_workspace_session()
+    assert len(loaded_tabs) == 2 and active_idx == 1
+    assert loaded_tabs[0]["start"] == "NODE-{A:1}-{N:2}"
+
+    # Corrupt JSON row falls back safely instead of crashing
+    with db.connection_scope() as conn:
+        conn.execute("UPDATE workspace_sessions SET tabs_json = '{corrupt json' WHERE id = 1;")
+        conn.commit()
+    fb_tabs, fb_idx = db.load_workspace_session()
+    assert fb_tabs == [] and fb_idx == 0
+
+    # 2. Batch tags + tag filtering + batch comparison + analytics
+    b1 = db.save_batch("CH1A", 5, "CH1B", "CH1F", progression_mode="alpha_bijective", stride=1)
+    b2 = db.save_batch("CH1F", 10, "CH1G", "CH1P", progression_mode="alpha_bijective", stride=1)
+    db.add_tag_to_batch(b1, "Production", "#047857")
+    db.add_tag_to_batch(b2, "Audit", "#0078D4")
+
+    assert db.get_batches_count(tag_filter="Production") == 1
+    prod_batches = db.get_batches(tag_filter="Production")
+    assert len(prod_batches) == 1 and prod_batches[0]["id"] == b1
+    assert len(db.list_all_tags()) == 2
+    assert db.remove_tag_from_batch(b2, "Audit") is True
+
+    diff = db.compare_batches(b1, b2)
+    assert diff["chain_a_to_b"] is True
+    assert diff["same_mode"] is True
+    assert diff["entry_delta"] == 5
+
+    analytics = db.get_analytics_summary(include_shards=True)
+    assert analytics["total_batches"] == 2
+    assert analytics["total_entries"] == 15
+    assert analytics["mode_breakdown"]["alpha_bijective"]["batches"] == 2
+
+    # 3. Export profiles & PRAGMA integrity_check
+    pid = db.save_export_profile("Audit Archive", "csv", compress_gzip=True, split_max_rows=10000, write_sha256=True)
+    profiles = db.get_export_profiles()
+    assert len(profiles) == 1 and profiles[0]["compress_gzip"] is True
+    assert db.delete_export_profile(pid) is True
+    assert db.run_integrity_check()["all_ok"] is True
+
+
+

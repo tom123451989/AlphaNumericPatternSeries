@@ -54,3 +54,27 @@ def test_custom_expression_templates_and_validation():
         validate_expression_template("")
     with pytest.raises(ValueError):
         validate_expression_template("NO_PLACEHOLDER_HERE")
+
+
+def test_v6_extended_tokens_check_hex_date():
+    from core.expression_formatter import compute_check_digit
+
+    chk = compute_check_digit("NODE-A-01")
+    assert len(chk) == 1
+    assert chk in "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    assert chk != compute_check_digit("NODE-A-02")
+
+    out = format_expression(
+        "NODE-A-01",
+        template="[{DATE} | #{HEX} | {CHECK}] {CODE}",
+        entry_index=255,
+        generation_date="2026-12-27",
+    )
+    assert out == f"[2026-12-27 | #FF | {chk}] NODE-A-01"
+    assert verify_expression(
+        "NODE-A-01",
+        out,
+        template="[{DATE} | #{HEX} | {CHECK}] {CODE}",
+        entry_index=255,
+        generation_date="2026-12-27",
+    ) is True

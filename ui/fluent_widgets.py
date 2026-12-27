@@ -364,7 +364,7 @@ class TopHeaderBar(QFrame):
         for key, meta in ACCENT_PRESETS.items():
             self.accent_combo.addItem(str(meta["label"]), key)
         self.accent_combo.setMinimumWidth(112)
-        self.accent_combo.setToolTip("Select Accent Color (Azure Blue, Emerald, Violet, Amber)")
+        self.accent_combo.setToolTip("Select Accent Color (Azure Blue, Emerald, Violet, Amber, Rose, Slate)")
         layout.addWidget(self.accent_combo)
 
         # Quick Dark/Light Toggle Pill
@@ -1021,21 +1021,24 @@ class HardwareTelemetryPill(QFrame):
 class RangeExportDialog(QDialog):
     """
     Compact dialog for exporting a bounded slice [From Entry # .. To Entry #]
-    from a massive (Billion, Trillion, 1.0e+121+) series in seconds.
+    from a massive (Billion, Trillion, 1.0e+121+) series in seconds,
+    with support for saved Export Profiles.
     """
 
     def __init__(
         self,
         total_entries: int,
-        formats: Tuple[str, ...] = ("txt", "csv", "jsonl"),
+        formats: Tuple[str, ...] = ("txt", "csv", "jsonl", "sql", "html"),
+        db_manager=None,
         parent: Optional[QWidget] = None,
     ):
         super().__init__(parent)
         from core.sequence_generator import format_scale_label
 
+        self.db_manager = db_manager
         self.total_entries = max(1, int(total_entries))
         self.setWindowTitle("Export Range Slice")
-        self.setMinimumWidth(460)
+        self.setMinimumWidth(520)
         self.selected_start: int = 1
         self.selected_end: int = min(self.total_entries, 100_000)
         self.selected_format: str = formats[0]
@@ -1053,6 +1056,24 @@ class RangeExportDialog(QDialog):
         )
         info_lbl.setWordWrap(True)
         layout.addWidget(info_lbl)
+
+        if self.db_manager is not None and hasattr(self.db_manager, "get_export_profiles"):
+            prof_row = QHBoxLayout()
+            prof_row.setSpacing(6)
+            prof_lbl = QLabel("Export Profile:")
+            prof_lbl.setObjectName("SectionHeader")
+            prof_row.addWidget(prof_lbl)
+            self.profile_combo = QComboBox()
+            self.profile_combo.addItem("(Custom / Current)", None)
+            for p in self.db_manager.get_export_profiles():
+                self.profile_combo.addItem(p["name"], p)
+            self.profile_combo.currentIndexChanged.connect(self._apply_selected_profile)
+            prof_row.addWidget(self.profile_combo, stretch=1)
+            save_prof_btn = QPushButton("Save Profile...")
+            save_prof_btn.setObjectName("PresetChipBtn")
+            save_prof_btn.clicked.connect(self._save_current_profile)
+            prof_row.addWidget(save_prof_btn)
+            layout.addLayout(prof_row)
 
         range_row = QHBoxLayout()
         range_row.setSpacing(10)
@@ -1177,6 +1198,43 @@ class RangeExportDialog(QDialog):
         self.split_max_rows = int(self.split_spin.value())
         self.write_sha256 = bool(self.sha256_chk.isChecked())
         self.accept()
+
+    def _apply_selected_profile(self, index: int) -> None:
+        prof = self.profile_combo.itemData(index)
+        if not prof:
+            return
+        idx_fmt = self.fmt_combo.findData(prof.get("fmt"))
+        if idx_fmt >= 0:
+            self.fmt_combo.setCurrentIndex(idx_fmt)
+        self.compress_chk.setChecked(bool(prof.get("compress_gzip")))
+        self.split_spin.setValue(int(prof.get("split_max_rows") or 0))
+        self.sha256_chk.setChecked(bool(prof.get("write_sha256")))
+
+    def _save_current_profile(self) -> None:
+        from PySide6.QtWidgets import QInputDialog
+
+        if self.db_manager is None:
+            return
+        name, ok = QInputDialog.getText(self, "Save Export Profile", "Profile name:")
+        if not ok or not name.strip():
+            return
+        self.db_manager.save_export_profile(
+            name=name.strip(),
+            fmt=str(self.fmt_combo.currentData() or "txt"),
+            compress_gzip=bool(self.compress_chk.isChecked()),
+            split_max_rows=int(self.split_spin.value()),
+            write_sha256=bool(self.sha256_chk.isChecked()),
+        )
+        self.profile_combo.blockSignals(True)
+        self.profile_combo.clear()
+        self.profile_combo.addItem("(Custom / Current)", None)
+        sel_idx = 0
+        for p in self.db_manager.get_export_profiles():
+            self.profile_combo.addItem(p["name"], p)
+            if p["name"] == name.strip():
+                sel_idx = self.profile_combo.count() - 1
+        self.profile_combo.setCurrentIndex(sel_idx)
+        self.profile_combo.blockSignals(False)
 
 
 class OffsetCalculatorDialog(QDialog):

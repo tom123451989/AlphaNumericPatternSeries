@@ -14,6 +14,7 @@ import os
 from datetime import datetime
 from typing import Any, Dict, Optional
 from PySide6.QtCore import Qt, QModelIndex, QTimer, Signal
+from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -22,6 +23,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMessageBox,
@@ -30,6 +32,7 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QTableView,
     QVBoxLayout,
+    QWidget,
 )
 
 from core.sequence_generator import format_scale_label
@@ -115,6 +118,11 @@ class DatabaseWindow(QDialog):
         self.audit_btn.clicked.connect(self._audit_chain_continuity)
         header_layout.addWidget(self.audit_btn)
 
+        self.insights_btn = QPushButton("Insights...")
+        self.insights_btn.setToolTip("View mode distribution analytics and run SQLite PRAGMA integrity check")
+        self.insights_btn.clicked.connect(self._open_analytics_dialog)
+        header_layout.addWidget(self.insights_btn)
+
         self.compact_btn = QPushButton("Compact Database (VACUUM)")
         self.compact_btn.setToolTip("Reclaim disk space and optimize database using SQLite VACUUM")
         self.compact_btn.clicked.connect(self._compact_database)
@@ -182,6 +190,16 @@ class DatabaseWindow(QDialog):
         self.code_combo.addItem("All")
         self.code_combo.currentTextChanged.connect(self._schedule_filter_changed)
         filter_layout.addWidget(self.code_combo, stretch=1)
+
+        # Tag filter
+        tag_lbl = QLabel("Tag:")
+        tag_lbl.setObjectName("SectionHeader")
+        filter_layout.addWidget(tag_lbl)
+
+        self.tag_combo = QComboBox()
+        self.tag_combo.addItem("All Tags")
+        self.tag_combo.currentIndexChanged.connect(self._on_sort_or_reset_page)
+        filter_layout.addWidget(self.tag_combo)
 
         # Sort order
         sort_lbl = QLabel("Sort:")
@@ -292,6 +310,16 @@ class DatabaseWindow(QDialog):
         self.export_batch_txt_btn = QPushButton("Export Batch TXT")
         self.export_batch_txt_btn.clicked.connect(self._export_selected_txt)
         action_layout.addWidget(self.export_batch_txt_btn)
+
+        self.tag_batch_btn = QPushButton("Tag...")
+        self.tag_batch_btn.setToolTip("Assign or remove a project tag on the selected batch")
+        self.tag_batch_btn.clicked.connect(self._manage_selected_tags)
+        action_layout.addWidget(self.tag_batch_btn)
+
+        self.compare_btn = QPushButton("Compare...")
+        self.compare_btn.setToolTip("Compare two batches side-by-side for mode/stride diff and chain continuity")
+        self.compare_btn.clicked.connect(self._compare_selected_batches)
+        action_layout.addWidget(self.compare_btn)
 
         self.delete_btn = QPushButton("Delete Batch")
         self.delete_btn.setObjectName("DangerButton")
@@ -458,6 +486,17 @@ class DatabaseWindow(QDialog):
             self.code_combo.setCurrentIndex(0)
         self.code_combo.blockSignals(False)
 
+        if hasattr(self, "tag_combo"):
+            prev_tag = self.tag_combo.currentText() or "All Tags"
+            self.tag_combo.blockSignals(True)
+            self.tag_combo.clear()
+            self.tag_combo.addItem("All Tags")
+            for tg in self.db_manager.list_all_tags():
+                self.tag_combo.addItem(tg["name"])
+            t_idx = self.tag_combo.findText(prev_tag)
+            self.tag_combo.setCurrentIndex(t_idx if t_idx >= 0 else 0)
+            self.tag_combo.blockSignals(False)
+
         self.current_page = 0
         self._load_current_page()
 
@@ -482,10 +521,16 @@ class DatabaseWindow(QDialog):
             code_filter_param = code_filter
 
         sort_by = self.sort_combo.currentData() or "date_desc"
+        tag_filter = None
+        if hasattr(self, "tag_combo"):
+            tf = self.tag_combo.currentText().strip()
+            if tf and tf != "All Tags":
+                tag_filter = tf
 
         self.total_batches = self.db_manager.get_batches_count(
             search_term=search_term if search_term else None,
             starting_code_filter=code_filter_param,
+            tag_filter=tag_filter,
         )
         self.total_pages = max(1, (self.total_batches + self.PAGE_SIZE - 1) // self.PAGE_SIZE)
         if self.current_page >= self.total_pages:
@@ -498,6 +543,7 @@ class DatabaseWindow(QDialog):
             sort_by=sort_by,
             limit=self.PAGE_SIZE,
             offset=offset,
+            tag_filter=tag_filter,
         )
         self.table_model.set_batches(batches)
         self.batch_count_badge.setText(f"{self.total_batches:,} batch(es)")
@@ -777,8 +823,150 @@ class DatabaseWindow(QDialog):
         else:
             QMessageBox.critical(self, "Compaction Failed", msg)
 
+    def _manage_selected_tags(self):
+        batch = self._get_selected_batch()
+        if not batch:
+            QMessageBox.information(self, "No Selection", "Please select a batch to tag.")
+            return
+        bid = int(batch["id"])
+        existing = [t["name"] for t in self.db_manager.get_batch_tags(bid)]
+        hint = f"Current tags: {', '.join(existing) or '(none)'}\nEnter tag name (prefix with '-' to remove):"
+        raw, ok = QInputDialog.getText(self, f"Tag Batch #{bid}", hint)
+        if not ok or not raw.strip():
+            return
+        txt = raw.strip()
+        if txt.startswith("-") and len(txt) > 1:
+            self.db_manager.remove_tag_from_batch(bid, txt[1:].strip())
+        else:
+            self.db_manager.add_tag_to_batch(bid, txt)
+        self.refresh_batches(reload_shards=False)
+
+    def _compare_selected_batches(self):
+        rows = self.table_view.selectionModel().selectedRows()
+        if len(rows) >= 2:
+            ba = self.table_model.get_batch_at(rows[0].row())
+            bb = self.table_model.get_batch_at(rows[1].row())
+            id_a, id_b = int(ba["id"]), int(bb["id"])
+        else:
+            sel = self._get_selected_batch()
+            if not sel:
+                QMessageBox.information(
+                    self, "Select Batch", "Select two batches (Ctrl+Click) or select one and enter the second ID."
+                )
+                return
+            id_a = int(sel["id"])
+            id_b, ok = QInputDialog.getInt(
+                self, "Compare With Batch ID", f"Compare Batch #{id_a} with Batch #:", value=max(1, id_a - 1), minValue=1
+            )
+            if not ok:
+                return
+        try:
+            diff = self.db_manager.compare_batches(id_a, id_b)
+        except Exception as exc:
+            QMessageBox.warning(self, "Compare Failed", str(exc))
+            return
+        ba, bb = diff["batch_a"], diff["batch_b"]
+        msg = (
+            f"Batch #{ba['id']} ({ba['starting_code']} -> {ba['last_sequence']})\n"
+            f"  vs\n"
+            f"Batch #{bb['id']} ({bb['starting_code']} -> {bb['last_sequence']})\n\n"
+            f"• Mode Match: {'Yes' if diff['same_mode'] else 'No'} ({ba.get('progression_mode')} vs {bb.get('progression_mode')})\n"
+            f"• Stride Match: {'Yes' if diff['same_stride'] else 'No'} ({ba.get('stride')} vs {bb.get('stride')})\n"
+            f"• Mantra Match: {'Yes' if diff['same_mantra'] else 'No'}\n"
+            f"• Entry Delta (B - A): {diff['entry_delta']:+,}\n"
+            f"• Continuous Link (A.last == B.start): {'YES' if diff['chain_a_to_b'] else 'No'}\n"
+            f"• Reverse Link (B.last == A.start): {'YES' if diff['chain_b_to_a'] else 'No'}"
+        )
+        QMessageBox.information(self, f"Batch Comparison: #{id_a} vs #{id_b}", msg)
+
+    def _open_analytics_dialog(self):
+        summary = self.root_db_manager.get_analytics_summary(include_shards=True)
+        dlg = DatabaseAnalyticsDialog(self.root_db_manager, summary, parent=self)
+        dlg.exec()
+
     def closeEvent(self, event):
         if self.export_worker and self.export_worker.isRunning():
             self.export_worker.cancel()
             self.export_worker.wait(2000)
         super().closeEvent(event)
+
+
+class ModeDistributionChart(QWidget):
+    """Lightweight pure-QPainter horizontal bar chart for database progression mode breakdown."""
+
+    def __init__(self, mode_breakdown: Dict[str, Dict[str, int]], parent=None):
+        super().__init__(parent)
+        self.mode_breakdown = mode_breakdown or {}
+        self.setMinimumHeight(max(90, 32 * max(1, len(self.mode_breakdown)) + 16))
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w = self.width()
+        if not self.mode_breakdown:
+            painter.setPen(QColor("#9CA6B8"))
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "No batches saved yet.")
+            painter.end()
+            return
+        max_b = max((v.get("batches", 0) for v in self.mode_breakdown.values()), default=1) or 1
+        colors = ["#0078D4", "#059669", "#7C3AED", "#D97706", "#E11D48"]
+        y = 10
+        bar_area_x = 175
+        bar_max_w = max(80, w - bar_area_x - 95)
+        for idx, (mode_name, stats) in enumerate(sorted(self.mode_breakdown.items())):
+            cnt_b = int(stats.get("batches", 0))
+            painter.setPen(QColor("#9CA6B8"))
+            painter.drawText(10, y, bar_area_x - 16, 22, Qt.AlignmentFlag.AlignVCenter, mode_name)
+            fill_w = max(6, int((cnt_b / max_b) * bar_max_w))
+            painter.setBrush(QColor(colors[idx % len(colors)]))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawRoundedRect(bar_area_x, y + 3, fill_w, 16, 4, 4)
+            painter.setPen(QColor("#9CA6B8"))
+            painter.drawText(bar_area_x + fill_w + 8, y, 80, 22, Qt.AlignmentFlag.AlignVCenter, f"{cnt_b:,} batch")
+            y += 28
+        painter.end()
+
+
+class DatabaseAnalyticsDialog(QDialog):
+    """Analytics summary, mode distribution chart, and PRAGMA integrity runner."""
+
+    def __init__(self, db_manager: DatabaseManager, summary: Dict[str, Any], parent=None):
+        super().__init__(parent)
+        self.db_manager = db_manager
+        self.setWindowTitle("Database Insights & Integrity")
+        self.setMinimumWidth(560)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 18, 18, 18)
+        layout.setSpacing(12)
+
+        hdr = QLabel(
+            f"<b>Total Batches:</b> {summary.get('total_batches', 0):,} &nbsp;|&nbsp; "
+            f"<b>Total Entries:</b> {format_scale_label(summary.get('total_entries', 0))} &nbsp;|&nbsp; "
+            f"<b>Disk:</b> {_fmt_size(summary.get('disk_bytes', 0))} &nbsp;|&nbsp; "
+            f"<b>Chunks:</b> {summary.get('shard_count', 0)}"
+        )
+        hdr.setWordWrap(True)
+        layout.addWidget(hdr)
+
+        chart = ModeDistributionChart(summary.get("mode_breakdown") or {}, parent=self)
+        layout.addWidget(chart)
+
+        self.integrity_lbl = QLabel("SQLite Integrity Status: Not checked yet.")
+        self.integrity_lbl.setObjectName("HeaderSubtitle")
+        layout.addWidget(self.integrity_lbl)
+
+        btn_row = QHBoxLayout()
+        check_btn = QPushButton("Run PRAGMA integrity_check")
+        check_btn.setObjectName("PrimaryButton")
+        check_btn.clicked.connect(self._run_integrity)
+        btn_row.addWidget(check_btn)
+        btn_row.addStretch()
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(self.accept)
+        btn_row.addWidget(close_btn)
+        layout.addLayout(btn_row)
+
+    def _run_integrity(self):
+        res = self.db_manager.run_integrity_check()
+        status = "ALL OK (Active DB & Chunks healthy)" if res.get("all_ok") else f"Issues detected: {res.get('active_status')}"
+        self.integrity_lbl.setText(f"SQLite Integrity Status: {status}")

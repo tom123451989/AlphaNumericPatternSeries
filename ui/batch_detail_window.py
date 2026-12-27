@@ -419,6 +419,8 @@ class BatchDetailWindow(QDialog):
         ext_map = {
             "csv": ("CSV Files (*.csv *.csv.gz);;All Files (*.*)", "Export Batch as CSV"),
             "jsonl": ("JSON Lines (*.jsonl *.jsonl.gz);;All Files (*.*)", "Export Batch as JSONL"),
+            "sql": ("SQL Script (*.sql *.sql.gz);;All Files (*.*)", "Export Batch as SQL"),
+            "html": ("HTML Report (*.html *.html.gz);;All Files (*.*)", "Export Batch as HTML"),
             "txt": ("Text Files (*.txt *.txt.gz);;All Files (*.*)", "Export Batch as TXT"),
         }
         filter_str, dialog_title = ext_map.get(fmt, ("Text Files (*.txt *.txt.gz);;All Files (*.*)", "Export Batch"))
@@ -490,7 +492,12 @@ class BatchDetailWindow(QDialog):
         if self.total_entries == 0:
             QMessageBox.information(self, "Empty", "No entries to export.")
             return
-        dlg = RangeExportDialog(self.total_entries, formats=("txt", "csv", "jsonl"), parent=self)
+        dlg = RangeExportDialog(
+            self.total_entries,
+            formats=("txt", "csv", "jsonl", "sql", "html"),
+            db_manager=self.db_manager,
+            parent=self,
+        )
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self._start_streaming_export(
                 dlg.selected_format,
