@@ -26,7 +26,14 @@ from PySide6.QtWidgets import (
 )
 
 
-from core.version import APP_DEVELOPER, APP_NAME, APP_VERSION, GITHUB_URL, RELEASES_API_URL
+from core.version import (
+    APP_DEVELOPER,
+    APP_NAME,
+    APP_VERSION,
+    GITHUB_URL,
+    RELEASES_API_URL,
+    get_platform_arch_label,
+)
 from ui.styles import apply_windows_titlebar_theme, detect_active_theme_mode, get_palette
 from ui.workers import ReleaseCheckWorker, ReleaseDownloadWorker
 
@@ -361,7 +368,9 @@ class AboutDialog(QDialog):
         title_col.setSpacing(4)
         title_lbl = QLabel(APP_NAME)
         title_lbl.setObjectName("HeaderTitle")
-        meta_lbl = QLabel(f"<b>Version:</b> {APP_VERSION} &nbsp;|&nbsp; <b>Developer:</b> {APP_DEVELOPER}")
+        meta_lbl = QLabel(
+            f"<b>Version:</b> {APP_VERSION} &nbsp;|&nbsp; <b>Runtime:</b> {get_platform_arch_label()} &nbsp;|&nbsp; <b>Developer:</b> {APP_DEVELOPER}"
+        )
         desc_lbl = QLabel(
             "High-performance Windows desktop tool for alphanumeric sequence generation, "
             "Knuth-arrow formatting, and chunked SQLite management."
@@ -393,7 +402,7 @@ class AboutDialog(QDialog):
             "• <b>Capacity:</b> <b>Unlimited</b> entries per batch (Billions, Trillions, Quadrillions+) with O(1) virtual storage<br>"
             "• <b>Engine:</b> Multi-core parallel processing + PySide6 Fluent UI + SQLite3 WAL<br>"
             "• <b>Database Scaling:</b> Mantra deduplication, paginated viewer, and automatic multi-file DB chunking<br>"
-            "• <b>Platforms &amp; Mode:</b> Windows, Ubuntu Linux &amp; macOS — 100% Offline standalone application<br>"
+            "• <b>Platforms &amp; Mode:</b> Windows (x64 &amp; ARM64), Ubuntu Linux &amp; macOS — 100% Offline standalone application<br>"
             f'• <b>GitHub Repository:</b> <a href="{GITHUB_URL}" '
             f'style="color: {accent};">github.com/tom123451989/AlphaNumericPatternSeries</a>'
         )

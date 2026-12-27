@@ -155,3 +155,12 @@ UI rendering stays strictly isolated from compute and disk I/O via `PySide6.QtCo
 - **Live Hardware Telemetry Pill (`HardwareTelemetryPill`)**: Compact glassmorphic capsule (`CPU % °C • RAM % °C • GPU % °C • HDD % °C`) embedded cleanly in the Top Header strip, driven asynchronously every 2 seconds by `HardwareMonitorWorker` with graceful `--%`/`--°C` fallbacks and toggleable via Settings.
 - **In-App Updater (`ReleaseUpdateWidget`)**: Embedded inside both `AboutDialog` and the `About & Docs` page, checking GitHub Releases, selecting the matching platform installer (`.exe` / `.deb` / `.dmg`), streaming downloads with progress & PE/header verification, and launching the installer upon confirmation.
 - **Power Utilities**: Non-blocking `RangeExportDialog` (`From #`–`To #` CSV slice streaming), $O(1)$ `OffsetCalculatorDialog` (`Peek #N...`), persistent SQLite **Mantra Quick-Pick** combobox, and right-click table row context menus.
+
+---
+
+## 8. v5.0 Multi-Architecture Engine, Checkpoints & Telemetry Hub
+
+- **Native Windows ARM64 & x64 Packaging**: `build_release.py`, `installer.iss`, and `installer_payload.iss` target both `x64` (`x64compatible`) and `arm64` (`ArchitecturesAllowed=arm64`, `PySide6>=6.9.0`), with dedicated GitHub Actions `windows-11-arm` CI and architecture-aware updater selection.
+- **Multi-Mode & Stride Progression**: Supports bijective A–Z, zero-padded numeric `0–9`, and positional base-36 `0–9A–Z` with arbitrary stride `k`, `$O(L)$` reverse distance calculation (`ReverseLookupDialog`), and named custom template libraries (`{CODE}`, `{INDEX}`, `{STEP}`, `{MANTRA}`).
+- **Multi-Tab Workspace, Checkpointing & Chain Audit**: Concurrent independent tabs sharing unified SQLite persistence, crash-safe `session_checkpoints` recovery banners, gzip/split multi-part `.sha256` streaming exports, regex display filtering, and full Active+Chunk continuity auditing (`ChainAuditWorker`).
+- **Compute Analytics**: Rolling CPU%/RAM% dual-series area chart (`TelemetryHistoryChart`) and on-demand multi-core speedup benchmark (`BenchmarkWorker`).

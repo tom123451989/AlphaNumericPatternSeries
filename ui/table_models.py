@@ -111,14 +111,86 @@ class SpreadsheetTableModel(QAbstractTableModel):
         self._total_entries: int = 0
         self._display_count: int = 0
         self._template: Optional[str] = None
+        self._mantra: str = ""
+        self._stride: int = 1
+        self._mode: str = "alpha_bijective"
+        self._filter_query: str = ""
+        self._filtered_indices: Optional[List[int]] = None
 
     def set_template(self, template: Optional[str]) -> None:
         self.beginResetModel()
         self._template = template or None
         self.endResetModel()
 
+    def set_format_context(
+        self,
+        template: Optional[str] = None,
+        mantra: str = "",
+        stride: int = 1,
+        mode: str = "alpha_bijective",
+    ) -> None:
+        self.beginResetModel()
+        self._template = template or None
+        self._mantra = mantra or ""
+        self._stride = max(1, int(stride or 1))
+        self._mode = mode or "alpha_bijective"
+        self._recompute_filter()
+        self.endResetModel()
+
     def get_template(self) -> Optional[str]:
         return self._template
+
+    def set_display_filter(self, query: str) -> None:
+        cleaned = (query or "").strip()
+        if cleaned == self._filter_query:
+            return
+        self.beginResetModel()
+        self._filter_query = cleaned
+        self._recompute_filter()
+        self.endResetModel()
+
+    def _entry_idx_for_row(self, row: int) -> int:
+        if self._filtered_indices is not None:
+            return self._filtered_indices[row]
+        return self._total_entries - row
+
+    def _format_row_expr(self, entry_idx: int) -> str:
+        return format_expression(
+            self.codes[entry_idx - 1],
+            template=self._template,
+            entry_index=entry_idx,
+            stride=self._stride,
+            mantra=self._mantra,
+        )
+
+    def _recompute_filter(self) -> None:
+        import re
+
+        base_count = min(self._total_entries, self.MAX_DISPLAY_ROWS)
+        if not self._filter_query or base_count == 0:
+            self._filtered_indices = None
+            self._display_count = base_count
+            return
+
+        pat = None
+        try:
+            pat = re.compile(self._filter_query, re.IGNORECASE)
+        except re.error:
+            pat = None
+        q_low = self._filter_query.lower()
+        matched: List[int] = []
+        for r in range(base_count):
+            entry_idx = self._total_entries - r
+            seq = self.codes[entry_idx]
+            expr = self._format_row_expr(entry_idx)
+            if pat is not None:
+                ok = bool(pat.search(seq) or pat.search(expr))
+            else:
+                ok = q_low in seq.lower() or q_low in expr.lower()
+            if ok:
+                matched.append(entry_idx)
+        self._filtered_indices = matched
+        self._display_count = len(matched)
 
     def set_codes(self, codes: List[str]) -> None:
         """
@@ -130,14 +202,12 @@ class SpreadsheetTableModel(QAbstractTableModel):
         self.codes = codes
         if hasattr(codes, "total_entries"):
             self._total_entries = codes.total_entries()
+            self._stride = getattr(codes, "stride", self._stride)
+            self._mode = getattr(codes, "mode", self._mode)
         else:
             self._total_entries = max(0, len(codes) - 1)
 
-        if self._total_entries > self.MAX_DISPLAY_ROWS:
-            self._display_count = self.MAX_DISPLAY_ROWS
-        else:
-            self._display_count = self._total_entries
-
+        self._recompute_filter()
         self.endResetModel()
 
     def clear(self) -> None:
@@ -148,6 +218,7 @@ class SpreadsheetTableModel(QAbstractTableModel):
         self.codes = []
         self._total_entries = 0
         self._display_count = 0
+        self._filtered_indices = None
         self.endResetModel()
 
     def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
@@ -172,9 +243,11 @@ class SpreadsheetTableModel(QAbstractTableModel):
                 if 0 <= section < len(self.HEADERS):
                     return self.HEADERS[section]
             elif orientation == Qt.Orientation.Vertical:
-                return _format_vertical_row_num(self._total_entries - section)
+                entry_num = self._entry_idx_for_row(section) if 0 <= section < self._display_count else (self._total_entries - section)
+                return _format_vertical_row_num(entry_num)
         elif role == Qt.ItemDataRole.ToolTipRole and orientation == Qt.Orientation.Vertical:
-            return f"{self._total_entries - section:,}"
+            entry_num = self._entry_idx_for_row(section) if 0 <= section < self._display_count else (self._total_entries - section)
+            return f"{entry_num:,}"
         elif role == Qt.ItemDataRole.TextAlignmentRole:
             if orientation == Qt.Orientation.Horizontal:
                 return Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
@@ -192,17 +265,13 @@ class SpreadsheetTableModel(QAbstractTableModel):
         if row < 0 or row >= self._display_count:
             return None
 
-        # Descending entry index (1-based index into codes)
-        # row 0 corresponds to latest entry (self._total_entries)
-        entry_idx = self._total_entries - row
+        entry_idx = self._entry_idx_for_row(row)
 
         if role == Qt.ItemDataRole.DisplayRole or role == Qt.ItemDataRole.EditRole:
             if col == 0:
-                # First column displays NEXT sequence value
                 return self.codes[entry_idx]
             elif col == 1:
-                # Second column displays COMPLETE expression generated using PREVIOUS sequence value
-                return format_expression(self.codes[entry_idx - 1], template=self._template)
+                return self._format_row_expr(entry_idx)
 
         elif role == Qt.ItemDataRole.TextAlignmentRole:
             return Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
@@ -226,8 +295,8 @@ class SpreadsheetTableModel(QAbstractTableModel):
         Row 0 returns the latest entry.
         """
         if 0 <= row < self._display_count:
-            entry_idx = self._total_entries - row
-            return self.codes[entry_idx], format_expression(self.codes[entry_idx - 1], template=self._template)
+            entry_idx = self._entry_idx_for_row(row)
+            return self.codes[entry_idx], self._format_row_expr(entry_idx)
         raise IndexError(f"Row {row} out of range (0..{self._display_count - 1})")
 
     def get_first_sequence(self) -> Optional[str]:
@@ -252,33 +321,45 @@ class SpreadsheetTableModel(QAbstractTableModel):
         """
         from core.sequence_generator import VirtualCodesSequence, _odometer_next
 
-        if isinstance(self.codes, VirtualCodesSequence):
+        tmpl = self._template
+        stride = self._stride
+        mantra = self._mantra
+        if isinstance(self.codes, VirtualCodesSequence) and self.codes.mode == "alpha_bijective" and self.codes.stride == 1:
             prefix = self.codes.prefix
             buf = bytearray(self.codes.suffix, "ascii")
             prev_code = self.codes.start_value
-            tmpl = self._template
             for idx in range(1, self._total_entries + 1):
                 _odometer_next(buf)
                 curr_code = f"{prefix}{buf.decode('ascii')}"
-                expr = format_expression(prev_code, template=tmpl)
+                expr = format_expression(prev_code, template=tmpl, entry_index=idx, stride=stride, mantra=mantra)
+                yield (idx, curr_code, expr)
+                prev_code = curr_code
+            return
+
+        if isinstance(self.codes, VirtualCodesSequence):
+            prev_code = self.codes.start_value
+            for idx in range(1, self._total_entries + 1):
+                curr_code = self.codes[idx]
+                expr = format_expression(prev_code, template=tmpl, entry_index=idx, stride=stride, mantra=mantra)
                 yield (idx, curr_code, expr)
                 prev_code = curr_code
             return
 
         for i in range(self._total_entries):
             seq = self.codes[i + 1]
-            expr = format_expression(self.codes[i], template=self._template)
+            expr = format_expression(self.codes[i], template=tmpl, entry_index=i + 1, stride=stride, mantra=mantra)
             yield (i + 1, seq, expr)
 
     def iter_entries_slice(self, start_k: int, end_k: int) -> Generator[Tuple[int, str, str], None, None]:
         """
         Yield (entry_number, sequence_code, formatted_expression) for an arbitrary inclusive range
-        [start_k .. end_k] using O(1) seek + in-place bytearray odometer iteration.
+        [start_k .. end_k] using O(1) seek + fast iteration across any mode & stride.
         """
         from core.sequence_generator import (
             VirtualCodesSequence,
             _odometer_next,
             letters_to_number,
+            lookup_code_at_offset,
             number_to_letters,
             split_start_code,
         )
@@ -288,6 +369,26 @@ class SpreadsheetTableModel(QAbstractTableModel):
         k1 = max(1, int(start_k))
         k2 = min(self._total_entries, int(end_k))
         if k1 > k2:
+            return
+
+        tmpl = self._template
+        stride = self._stride
+        mantra = self._mantra
+        if self._mode != "alpha_bijective" or stride != 1:
+            start_val = self.get_starting_code() or ""
+            prev_code = None
+            for idx in range(k1, k2 + 1):
+                if prev_code is None:
+                    curr_code, prev_code, expr = lookup_code_at_offset(
+                        start_val, idx, template=tmpl, mode=self._mode, stride=stride, mantra=mantra
+                    )
+                else:
+                    curr_code, _, _ = lookup_code_at_offset(
+                        start_val, idx, template=tmpl, mode=self._mode, stride=stride, mantra=mantra
+                    )
+                    expr = format_expression(prev_code, template=tmpl, entry_index=idx, stride=stride, mantra=mantra)
+                yield (idx, curr_code, expr)
+                prev_code = curr_code
             return
 
         if isinstance(self.codes, VirtualCodesSequence):
@@ -302,11 +403,10 @@ class SpreadsheetTableModel(QAbstractTableModel):
         prev_letters = number_to_letters(start_num + k1 - 1) if k1 > 1 else suffix
         buf = bytearray(prev_letters, "ascii")
         prev_code = f"{prefix}{prev_letters}"
-        tmpl = self._template
         for idx in range(k1, k2 + 1):
             _odometer_next(buf)
             curr_code = f"{prefix}{buf.decode('ascii')}"
-            expr = format_expression(prev_code, template=tmpl)
+            expr = format_expression(prev_code, template=tmpl, entry_index=idx, stride=stride, mantra=mantra)
             yield (idx, curr_code, expr)
             prev_code = curr_code
 
@@ -315,9 +415,9 @@ class SpreadsheetTableModel(QAbstractTableModel):
         Yields (entry_number, sequence_code, formatted_expression) for displayed latest entries in descending order.
         """
         for r in range(self._display_count):
-            entry_idx = self._total_entries - r
+            entry_idx = self._entry_idx_for_row(r)
             seq = self.codes[entry_idx]
-            expr = format_expression(self.codes[entry_idx - 1], template=self._template)
+            expr = self._format_row_expr(entry_idx)
             yield (entry_idx, seq, expr)
 
     def get_tsv_for_selection(self, selected_indexes: List[QModelIndex]) -> str:
@@ -326,28 +426,24 @@ class SpreadsheetTableModel(QAbstractTableModel):
         If no indexes are passed, returns all currently displayed rows (latest 50, descending).
         """
         if not selected_indexes:
-            # Return all displayed rows in descending order
             lines = []
             for r in range(self._display_count):
-                entry_idx = self._total_entries - r
+                entry_idx = self._entry_idx_for_row(r)
                 seq = self.codes[entry_idx]
-                expr = format_expression(self.codes[entry_idx - 1], template=self._template)
+                expr = self._format_row_expr(entry_idx)
                 lines.append(f"{seq}\t{expr}")
             return "\n".join(lines)
 
-        # Group by row
         rows_dict: Dict[int, Dict[int, str]] = {}
         for idx in selected_indexes:
             r = idx.row()
             c = idx.column()
+            if r < 0 or r >= self._display_count:
+                continue
             if r not in rows_dict:
                 rows_dict[r] = {}
-            entry_idx = self._total_entries - r
-            val = (
-                self.codes[entry_idx]
-                if c == 0
-                else format_expression(self.codes[entry_idx - 1], template=self._template)
-            )
+            entry_idx = self._entry_idx_for_row(r)
+            val = self.codes[entry_idx] if c == 0 else self._format_row_expr(entry_idx)
             rows_dict[r][c] = val
 
         sorted_rows = sorted(rows_dict.keys())
@@ -469,8 +565,10 @@ class DatabaseEntriesTableModel(QAbstractTableModel):
         super().__init__(parent)
         self.entries: List[Dict[str, Any]] = []
         self._virtual_mode: bool = False
-        self._v_prefix: str = ""
-        self._v_start_num: int = 0
+        self._v_start_code: str = ""
+        self._v_mode: str = "alpha_bijective"
+        self._v_stride: int = 1
+        self._v_mantra: str = ""
         self._v_offset: int = 0
         self._v_count: int = 0
 
@@ -483,31 +581,43 @@ class DatabaseEntriesTableModel(QAbstractTableModel):
         self.endResetModel()
 
     def set_virtual_page(
-        self, starting_code: str, total_entries: int, page_offset: int, page_size: int
+        self,
+        starting_code: str,
+        total_entries: int,
+        page_offset: int,
+        page_size: int,
+        mode: str = "alpha_bijective",
+        stride: int = 1,
+        mantra: str = "",
     ) -> None:
         """
         Configure O(1) virtual window [page_offset .. page_offset + page_size)
-        over a batch of any size up to 1,000,000,000 entries without allocating a list.
+        over a batch of any size up to 1.0e+121+ without allocating a list.
         """
-        from core.sequence_generator import split_start_code, letters_to_number
-
         self.beginResetModel()
         self.entries = []
         self._virtual_mode = True
-        self._v_prefix, suffix = split_start_code(starting_code)
-        self._v_start_num = letters_to_number(suffix)
+        self._v_start_code = starting_code
+        self._v_mode = mode or "alpha_bijective"
+        self._v_stride = max(1, int(stride or 1))
+        self._v_mantra = mantra or ""
         self._v_offset = max(0, page_offset)
         remaining = max(0, total_entries - self._v_offset)
         self._v_count = min(page_size, remaining)
         self.endResetModel()
 
     def _compute_virtual_row(self, row: int) -> Tuple[int, str, str]:
-        from core.sequence_generator import number_to_letters
+        from core.sequence_generator import lookup_code_at_offset
 
         k = self._v_offset + row + 1
-        curr_code = f"{self._v_prefix}{number_to_letters(self._v_start_num + k)}"
-        prev_code = f"{self._v_prefix}{number_to_letters(self._v_start_num + k - 1)}"
-        return k, curr_code, format_expression(prev_code)
+        curr_code, _, expr = lookup_code_at_offset(
+            self._v_start_code,
+            k,
+            mode=self._v_mode,
+            stride=self._v_stride,
+            mantra=self._v_mantra,
+        )
+        return k, curr_code, expr
 
     def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
         if parent.isValid():

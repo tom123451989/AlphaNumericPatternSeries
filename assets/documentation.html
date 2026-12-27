@@ -25,9 +25,9 @@
   <h1>AlphaNumeric Pattern Series Generator — Complete User Documentation</h1>
 
   <div class="meta">
-    <b>Application:</b> AlphaNumeric Pattern Series Generator (v4.0.0)<br>
+    <b>Application:</b> AlphaNumeric Pattern Series Generator (v5.0.0)<br>
     <b>Developer:</b> Chotu TPP<br>
-    <b>Platform:</b> Windows 10/11, Ubuntu Linux &amp; macOS (100% Offline Standalone App)<br>
+    <b>Platform:</b> Windows 10/11 (x64 &amp; ARM64), Ubuntu Linux &amp; macOS (100% Offline Standalone App)<br>
     <b>GitHub:</b> <a href="https://github.com/tom123451989/AlphaNumericPatternSeries">https://github.com/tom123451989/AlphaNumericPatternSeries</a><br>
     <b>Capacity:</b> Unlimited entries per batch (supports 1,000,000,000+ Billions, Trillions, Quadrillions, and beyond)
   </div>
@@ -83,7 +83,10 @@
     <li><b>Live Hardware Telemetry Pill:</b> Displays real-time CPU, RAM, GPU, and HDD load/temperatures in the top command strip (updated asynchronously every 2 seconds without blocking UI responsiveness). Toggle visibility from <b>Settings → Hardware Telemetry</b>.</li>
     <li><b>Peek #N Calculator &amp; Range Slice Export:</b> Click <b>Peek #N...</b> to jump instantly in <code>O(1)</code> time to any 1-based offset without generating intermediate rows, or use <b>Export Range...</b> (in the Workspace or Batch Detail view) to stream bounded <code>From #</code>–<code>To #</code> slices directly to CSV.</li>
     <li><b>Mantra Quick-Pick &amp; Row Context Menu:</b> Reuse saved Mantras from the Workspace dropdown (stored in SQLite), and right-click any generated or saved table row to copy the Sequence Code, Expression, or full row.</li>
-    <li><b>ℹ About &amp; In-App Updater:</b> Opens App Details, Quick Usage Guide, Developer Info (<b>Chotu TPP</b>), Complete Documentation, and an in-app <b>Check for Updates</b> panel that checks GitHub Releases and downloads/launches platform installers directly.</li>
+    <li><b>Multi-Tab Workspace &amp; Recovery Checkpoints (v5.0):</b> Open multiple independent chain tabs via <b>+ New Tab</b> sharing one SQLite database. Long autonomous runs automatically save recovery checkpoints so interrupted loops can resume cleanly.</li>
+    <li><b>Multi-Mode Progression, Stride &amp; Reverse Distance Solver:</b> Choose <i>Bijective A–Z</i>, <i>Zero-Padded Numeric 0–9</i>, or <i>Alphanumeric Base-36</i> with custom step stride, inspect custom formula tokens (<code>{CODE}</code>, <code>{INDEX}</code>, <code>{STEP}</code>, <code>{MANTRA}</code>), and solve exact step distance between two codes via <b>Find Δ...</b> (<code>Ctrl+D</code>).</li>
+    <li><b>Compressed/Split Exports &amp; Chain Auditor:</b> Stream gzip-compressed (<code>.gz</code>) or split multi-part exports with optional <code>.sha256</code> manifests, filter displayed table rows by substring or regex, benchmark CPU cores, and audit saved batch linkage via <b>Audit Chain...</b>.</li>
+    <li><b>ℹ About &amp; Architecture-Aware Updater:</b> Checks GitHub Releases and automatically selects Windows x64, Windows ARM64, Ubuntu <code>.deb</code>, or macOS <code>.dmg</code> installers.</li>
   </ul>
 
   <h2>5. Managing Large Databases &amp; DB Chunking</h2>

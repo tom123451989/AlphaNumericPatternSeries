@@ -3,11 +3,22 @@
 ; engine driven silently by installer_gui/installer_app.py.
 
 #define MyAppName "AlphaNumeric Pattern Series Generator"
-#define MyAppVersion "4.0.0"
+#define MyAppVersion "5.0.0"
 #define MyAppPublisher "Chotu TPP"
 #define MyAppExeName "AlphaNumericPatternSeries.exe"
 #define MyAppUserModelID "ChotuTPP.AlphaNumericPatternSeries.App"
 #define MyAppId "{{D377A37-9421-4DB3-A500-481E8CA10B1A}"
+
+#ifndef TargetArch
+  #define TargetArch "x64"
+#endif
+#if TargetArch == "arm64"
+  #define ArchAllowed "arm64"
+  #define ArchMode "arm64"
+#else
+  #define ArchAllowed "x64compatible"
+  #define ArchMode "x64compatible"
+#endif
 
 [Setup]
 AppId={#MyAppId}
@@ -20,6 +31,8 @@ AppSupportURL=https://github.com/tom123451989/AlphaNumericPatternSeries/releases
 DefaultDirName={localappdata}\Programs\AlphaNumericPatternSeries
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
+ArchitecturesAllowed={#ArchAllowed}
+ArchitecturesInstallIn64BitMode={#ArchMode}
 OutputDir=build_release
 OutputBaseFilename=payload_setup
 SetupIconFile=assets\app_icon.ico

@@ -861,7 +861,7 @@ def test_v2_version_dark_docs_templates_jsonl_and_bounded_auto(qapp, tmp_path, m
     from core.version import APP_VERSION
     from ui.about_dialog import AboutDialog, DocumentationDialog
 
-    assert APP_VERSION == "4.0.0"
+    assert APP_VERSION == "5.0.0"
 
     db_path = str(tmp_path / "v2_features_test.sqlite3")
     db_mgr = DatabaseManager(db_path=db_path)
@@ -870,7 +870,7 @@ def test_v2_version_dark_docs_templates_jsonl_and_bounded_auto(qapp, tmp_path, m
     # Dark documentation dialog styling
     about = AboutDialog(parent=window)
     doc = DocumentationDialog(parent=about)
-    assert "v4.0.0" in doc.browser.toPlainText()
+    assert "v5.0.0" in doc.browser.toPlainText()
     assert "#1E222B" in doc.browser.styleSheet() or "#1e222b" in doc.browser.styleSheet().lower()
     doc.close()
     about.close()
@@ -1456,3 +1456,148 @@ def test_v4_icon_hardware_pill_updater_slice_export_and_mantra_picker(qapp, tmp_
         pass
     about.close()
     window.close()
+
+
+def test_v5_arm64_modes_reverse_audit_tabs_checkpoints_and_split_gzip_export(qapp, tmp_path):
+    """
+    Verify major v5.0.0 additions:
+    - Windows ARM64 vs x64 release asset selection & build_release arch resolution
+    - Multi-mode progression (numeric_padded, alphanum_base36) & stride + extended format tokens
+    - O(L) Reverse distance solver (compute_code_distance & ReverseLookupDialog)
+    - Named custom templates catalog in SQLite & CustomTemplatesDialog
+    - Chain continuity & math parity auditing across saved batches
+    - Crash-safe Auto checkpoint recovery banner in MainWindow
+    - Multi-tab workspace isolation sharing single SQLite DB
+    - Regex spreadsheet filter & streaming gzip + split + .sha256 export
+    """
+    import gzip
+    import os
+    from build_release import resolve_target_arch
+    from core.expression_formatter import format_expression
+    from core.sequence_generator import compute_code_distance, generate_sequence_codes, lookup_code_at_offset
+    from ui.fluent_widgets import CustomTemplatesDialog, ReverseLookupDialog
+    from ui.workers import ReleaseCheckWorker
+
+    # 1. Windows ARM64 vs x64 packaging & asset selector
+    assert resolve_target_arch("arm64") == "arm64"
+    assert resolve_target_arch("ARM64") == "arm64"
+    assert resolve_target_arch("x64") == "x64"
+    multi_assets = [
+        {"name": "AlphaNumericPatternSeries_Setup.exe", "browser_download_url": "https://example.com/Setup.exe", "size": 100},
+        {"name": "AlphaNumericPatternSeries_Setup_ARM64.exe", "browser_download_url": "https://example.com/Setup_ARM64.exe", "size": 110},
+        {"name": "AlphaNumericPatternSeries_Portable_Win64.zip", "browser_download_url": "https://example.com/Win64.zip", "size": 80},
+        {"name": "AlphaNumericPatternSeries_Portable_WinARM64.zip", "browser_download_url": "https://example.com/WinARM64.zip", "size": 85},
+    ]
+    _, arm_name, _ = ReleaseCheckWorker.select_platform_asset(multi_assets, platform="win32", machine="ARM64")
+    _, x64_name, _ = ReleaseCheckWorker.select_platform_asset(multi_assets, platform="win32", machine="AMD64")
+    assert arm_name == "AlphaNumericPatternSeries_Setup_ARM64.exe"
+    assert x64_name == "AlphaNumericPatternSeries_Setup.exe"
+
+    # 2. Multi-mode progression, stride, extended tokens, and reverse distance solver
+    num_codes = generate_sequence_codes("SER0098", 3, mode="numeric_padded", stride=2)
+    assert num_codes == ["SER0098", "SER0100", "SER0102", "SER0104"]
+    b36_codes = generate_sequence_codes("X08", 3, mode="alphanum_base36", stride=1)
+    assert b36_codes == ["X08", "X09", "X0A", "X0B"]
+
+    seq_at_5, src_at_5, expr_at_5 = lookup_code_at_offset(
+        "SER0098", 5, template="[#{INDEX}|+{STEP}|{MANTRA}] {CODE}", mode="numeric_padded", stride=2, mantra="OM"
+    )
+    assert seq_at_5 == "SER0108" and src_at_5 == "SER0106" and expr_at_5 == "[#5|+2|OM] SER0106"
+    dist = compute_code_distance("A1A", "A1ZZ", mode="alpha_bijective", stride=1)
+    assert dist["entry_index"] == 701 and dist["exact_on_stride"] is True
+
+    # 3. Custom Templates Catalog + Chain Continuity Audit + Checkpoints
+    db_path = str(tmp_path / "v5_suite.sqlite3")
+    db_mgr = DatabaseManager(db_path=db_path)
+    db_mgr.save_custom_template("My Indexed Formula", "[#{INDEX}] {CODE}")
+    assert any(t["name"] == "My Indexed Formula" for t in db_mgr.get_custom_templates())
+
+    # Save two chained batches -> audit must pass clean
+    c1 = generate_sequence_codes("CHN1A", 5, mode="numeric_padded" if False else "alpha_bijective", stride=1)
+    db_mgr.save_batch("CHN1A", 5, c1[1], c1[-1], mantra_text="M1")
+    c2 = generate_sequence_codes(c1[-1], 4, mode="alpha_bijective", stride=1)
+    db_mgr.save_batch(c1[-1], 4, c2[1], c2[-1], mantra_text="M1")
+    clean_audit = db_mgr.audit_chain_continuity(include_shards=False)
+    assert clean_audit["is_clean"] is True and clean_audit["total_batches"] == 2
+
+    # Add a gapped batch -> audit catches break cleanly
+    db_mgr.save_batch("OTHER1A", 3, "OTHER1B", "OTHER1D", mantra_text="M2")
+    broken_audit = db_mgr.audit_chain_continuity(include_shards=False)
+    assert broken_audit["is_clean"] is False and len(broken_audit["chain_breaks"]) == 1
+
+    # Seed interrupted checkpoint -> MainWindow shows recovery banner on startup
+    db_mgr.save_auto_checkpoint("REC1A", 12, progression_mode="numeric_padded", stride=3, mantra_text="REC", cycles_completed=4, total_generated=48)
+    # Use clean DB for checkpoint test
+    db_ckpt_path = str(tmp_path / "v5_ckpt.sqlite3")
+    db_ckpt = DatabaseManager(db_path=db_ckpt_path)
+    db_ckpt.save_auto_checkpoint("SER0010", 10, progression_mode="numeric_padded", stride=2, mantra_text="M", cycles_completed=2, total_generated=20)
+
+    win = MainWindow(db_manager=db_ckpt)
+    assert not win.checkpoint_banner.isHidden()
+    assert "SER0010" in win.checkpoint_lbl.text()
+    win._dismiss_checkpoint()
+    assert win.checkpoint_banner.isHidden()
+    assert db_ckpt.get_auto_checkpoint() is None
+
+    # 4. Multi-tab workspace isolation & mode/stride generation
+    idx_tab2 = win.add_workspace_tab(start_value="SER0001", title="Numeric Tab")
+    assert idx_tab2 == 1
+    win.mode_combo.setCurrentIndex(win.mode_combo.findData("numeric_padded"))
+    win.stride_spin.setValue(5)
+    win.start_input.setText("SER0001")
+    win.count_input.setValue(12)
+    win.generate_series()
+    if win.generation_worker:
+        wait_for_worker(win.generation_worker)
+    assert win.table_model.get_last_sequence() == "SER0061"
+
+    # Regex display filter on table
+    win.table_filter_input.setText("SER0061")
+    qapp.processEvents()
+    assert win.table_model.rowCount() == 1
+    win.table_filter_input.clear()
+    assert win.table_model.rowCount() == 12
+
+    # Switch back to Tab 0 and ensure Tab 1's state didn't overwrite Tab 0's start code
+    win.workspace_tab_bar.setCurrentIndex(0)
+    assert win.start_input.text() != "SER0001"
+    win.workspace_tab_bar.setCurrentIndex(1)
+    assert win.table_model.get_last_sequence() == "SER0061"
+
+    # 5. ReverseLookupDialog + CustomTemplatesDialog
+    rev_dlg = ReverseLookupDialog("A1A", mode="alpha_bijective", stride=1, parent=win)
+    rev_dlg.target_edit.setText("A1ZZ")
+    rev_dlg.recompute()
+    assert "701" in rev_dlg.delta_lbl.text()
+    rev_dlg.close()
+
+    tmpl_dlg = CustomTemplatesDialog(db_ckpt, "[#{INDEX}] {CODE}", parent=win)
+    tmpl_dlg.name_edit.setText("TestP")
+    tmpl_dlg._save_item()
+    assert tmpl_dlg.list_widget.count() >= 1
+    tmpl_dlg.close()
+
+    # 6. Compressed + split + SHA256 Range Export (12 rows split max 5 -> 3 parts + .sha256)
+    out_csv = str(tmp_path / "split_series.csv")
+    win._start_background_export(
+        out_csv,
+        fmt="csv",
+        start_k=1,
+        end_k=12,
+        compress_gzip=True,
+        split_max_rows=5,
+        write_sha256=True,
+    )
+    if win.export_worker:
+        wait_for_worker(win.export_worker)
+
+    p1 = str(tmp_path / "split_series_part_0001.csv.gz")
+    p2 = str(tmp_path / "split_series_part_0002.csv.gz")
+    p3 = str(tmp_path / "split_series_part_0003.csv.gz")
+    sha = str(tmp_path / "split_series.csv.sha256")
+    assert os.path.isfile(p1) and os.path.isfile(p2) and os.path.isfile(p3)
+    assert os.path.isfile(sha)
+    with gzip.open(p1, "rt", encoding="utf-8-sig") as gz:
+        gz_lines = [l.strip() for l in gz.readlines() if l.strip()]
+    assert len(gz_lines) == 6  # header + 5 rows
+    win.close()

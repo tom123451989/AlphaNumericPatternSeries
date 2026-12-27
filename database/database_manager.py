@@ -138,7 +138,9 @@ class DatabaseManager:
                     first_sequence TEXT NOT NULL,
                     last_sequence TEXT NOT NULL,
                     mantra_text TEXT DEFAULT '',
-                    mantra_id INTEGER REFERENCES mantras(id)
+                    mantra_id INTEGER REFERENCES mantras(id),
+                    progression_mode TEXT DEFAULT 'alpha_bijective',
+                    stride INTEGER DEFAULT 1
                 )
                 """
             )
@@ -150,6 +152,12 @@ class DatabaseManager:
                 cursor.execute("ALTER TABLE generation_batches ADD COLUMN mantra_text TEXT DEFAULT '';")
             if "mantra_id" not in cols:
                 cursor.execute("ALTER TABLE generation_batches ADD COLUMN mantra_id INTEGER REFERENCES mantras(id);")
+            if "progression_mode" not in cols:
+                cursor.execute(
+                    "ALTER TABLE generation_batches ADD COLUMN progression_mode TEXT DEFAULT 'alpha_bijective';"
+                )
+            if "stride" not in cols:
+                cursor.execute("ALTER TABLE generation_batches ADD COLUMN stride INTEGER DEFAULT 1;")
 
             # Table 2: generated_entries
             cursor.execute(
@@ -206,6 +214,36 @@ class DatabaseManager:
                     )
                     """
                 )
+
+            # Table 6: expression_templates (Named custom user templates)
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS expression_templates (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT UNIQUE NOT NULL,
+                    template TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+
+            # Table 7: session_checkpoints (Crash-safe recovery for long Autonomous runs)
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS session_checkpoints (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    active INTEGER NOT NULL DEFAULT 0,
+                    starting_code TEXT NOT NULL DEFAULT '',
+                    count_str TEXT NOT NULL DEFAULT '100',
+                    progression_mode TEXT NOT NULL DEFAULT 'alpha_bijective',
+                    stride INTEGER NOT NULL DEFAULT 1,
+                    mantra_text TEXT NOT NULL DEFAULT '',
+                    cycles_completed INTEGER NOT NULL DEFAULT 0,
+                    total_generated_str TEXT NOT NULL DEFAULT '0',
+                    updated_at TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
 
             # Performance indexes
             cursor.execute(
@@ -382,12 +420,16 @@ class DatabaseManager:
         mantra_text: str = "",
         progress_callback: Optional[Callable[[int, int], None]] = None,
         chunk_size: int = 10_000,
+        progression_mode: str = "alpha_bijective",
+        stride: int = 1,
     ) -> int:
         """
         Save a complete batch using formulaic virtual storage and deduplicated mantra storage.
         Automatically rolls over older batches into compact chunk files if Auto-Split thresholds are reached.
         """
         created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        mode_val = (progression_mode or "alpha_bijective").strip().lower()
+        stride_val = max(1, int(stride or 1))
 
         with self.connection_scope() as conn:
             cursor = conn.cursor()
@@ -397,8 +439,9 @@ class DatabaseManager:
                 cursor.execute(
                     """
                     INSERT INTO generation_batches (
-                        created_at, starting_code, requested_entries, first_sequence, last_sequence, mantra_text, mantra_id
-                    ) VALUES (?, ?, ?, ?, ?, '', ?)
+                        created_at, starting_code, requested_entries, first_sequence, last_sequence,
+                        mantra_text, mantra_id, progression_mode, stride
+                    ) VALUES (?, ?, ?, ?, ?, '', ?, ?, ?)
                     """,
                     (
                         created_at,
@@ -407,6 +450,8 @@ class DatabaseManager:
                         first_sequence,
                         last_sequence,
                         mantra_id,
+                        mode_val,
+                        stride_val,
                     ),
                 )
                 batch_id = cursor.lastrowid
@@ -477,7 +522,9 @@ class DatabaseManager:
         where_clause, params = self._build_batch_filter_clause(search_term, starting_code_filter)
         query = (
             "SELECT b.id, b.created_at, b.starting_code, b.requested_entries, b.first_sequence, b.last_sequence, "
-            "COALESCE(NULLIF(b.mantra_text, ''), m.text, '') AS mantra_text "
+            "COALESCE(NULLIF(b.mantra_text, ''), m.text, '') AS mantra_text, "
+            "COALESCE(b.progression_mode, 'alpha_bijective') AS progression_mode, "
+            "COALESCE(b.stride, 1) AS stride "
             "FROM generation_batches b "
             "LEFT JOIN mantras m ON b.mantra_id = m.id" + where_clause
         )
@@ -565,7 +612,9 @@ class DatabaseManager:
                 SELECT b.id, b.created_at, b.starting_code, b.requested_entries,
                        b.first_sequence, b.last_sequence,
                        COALESCE(NULLIF(b.mantra_text, ''), m.text, '') AS mantra_text,
-                       b.mantra_id
+                       b.mantra_id,
+                       COALESCE(b.progression_mode, 'alpha_bijective') AS progression_mode,
+                       COALESCE(b.stride, 1) AS stride
                 FROM generation_batches b
                 LEFT JOIN mantras m ON b.mantra_id = m.id
                 WHERE b.id = ?
@@ -597,7 +646,12 @@ class DatabaseManager:
         if not batch:
             return None
         from core.sequence_generator import generate_sequence_codes
-        return generate_sequence_codes(batch["starting_code"], batch["requested_entries"])
+        return generate_sequence_codes(
+            batch["starting_code"],
+            batch["requested_entries"],
+            mode=batch.get("progression_mode") or "alpha_bijective",
+            stride=int(batch.get("stride") or 1),
+        )
 
     def get_batch_entries(
         self,
@@ -616,22 +670,59 @@ class DatabaseManager:
 
         start_code = batch["starting_code"]
         total_entries = batch["requested_entries"]
+        mode = batch.get("progression_mode") or "alpha_bijective"
+        stride = max(1, int(batch.get("stride") or 1))
+        mantra = batch.get("mantra_text") or ""
 
         from core.sequence_generator import (
             _odometer_next,
             letters_to_number,
+            lookup_code_at_offset,
             number_to_letters,
             split_start_code,
         )
         from core.expression_formatter import format_expression
 
+        off = offset if offset is not None else 0
+        lim = limit if limit is not None else total_entries
+        results = []
+
+        if mode != "alpha_bijective" or stride != 1:
+            if search_term and search_term.strip():
+                st_clean = search_term.strip().upper()
+                match_count = 0
+                scan_max = min(total_entries, 100_000)
+                for k in range(1, scan_max + 1):
+                    curr_code, _, expr = lookup_code_at_offset(
+                        start_code, k, mode=mode, stride=stride, mantra=mantra
+                    )
+                    if st_clean in curr_code.upper() or st_clean in expr.upper() or st_clean in str(k):
+                        if match_count >= off:
+                            results.append({
+                                "entry_number": k,
+                                "sequence_code": curr_code,
+                                "formatted_expression": expr,
+                            })
+                            if len(results) >= lim:
+                                break
+                        match_count += 1
+                return results
+            start_k = off + 1
+            end_k = min(total_entries, off + lim)
+            for k in range(start_k, end_k + 1):
+                curr_code, _, expr = lookup_code_at_offset(
+                    start_code, k, mode=mode, stride=stride, mantra=mantra
+                )
+                results.append({
+                    "entry_number": k,
+                    "sequence_code": curr_code,
+                    "formatted_expression": expr,
+                })
+            return results
+
         prefix, suffix = split_start_code(start_code)
         start_num = letters_to_number(suffix)
 
-        off = offset if offset is not None else 0
-        lim = limit if limit is not None else total_entries
-
-        results = []
         if search_term and search_term.strip():
             st_clean = search_term.strip().upper()
             match_count = 0
@@ -642,7 +733,7 @@ class DatabaseManager:
             for k in range(1, scan_max + 1):
                 _odometer_next(buf)
                 curr_code = f"{prefix}{buf.decode('ascii')}"
-                expr = format_expression(prev_code)
+                expr = format_expression(prev_code, entry_index=k, stride=stride, mantra=mantra)
                 if st_clean in curr_code.upper() or st_clean in expr.upper() or st_clean in str(k):
                     if match_count >= off:
                         results.append({
@@ -667,7 +758,7 @@ class DatabaseManager:
             for k in range(start_k, end_k + 1):
                 _odometer_next(buf)
                 curr_code = f"{prefix}{buf.decode('ascii')}"
-                expr = format_expression(prev_code)
+                expr = format_expression(prev_code, entry_index=k, stride=stride, mantra=mantra)
                 results.append({
                     "entry_number": k,
                     "sequence_code": curr_code,
@@ -697,13 +788,27 @@ class DatabaseManager:
         if k_start > k_end:
             return
 
+        mode = batch.get("progression_mode") or "alpha_bijective"
+        stride = max(1, int(batch.get("stride") or 1))
+        mantra = batch.get("mantra_text") or ""
+
         from core.sequence_generator import (
             _odometer_next,
             letters_to_number,
+            lookup_code_at_offset,
             number_to_letters,
             split_start_code,
         )
         from core.expression_formatter import format_expression
+
+        if mode != "alpha_bijective" or stride != 1:
+            start_code = batch["starting_code"]
+            for k in range(k_start, k_end + 1):
+                curr_code, _, expr = lookup_code_at_offset(
+                    start_code, k, mode=mode, stride=stride, mantra=mantra
+                )
+                yield k, curr_code, expr
+            return
 
         prefix, suffix = split_start_code(batch["starting_code"])
         start_num = letters_to_number(suffix)
@@ -714,7 +819,7 @@ class DatabaseManager:
         for k in range(k_start, k_end + 1):
             _odometer_next(buf)
             curr_code = f"{prefix}{buf.decode('ascii')}"
-            expr = format_expression(prev_code)
+            expr = format_expression(prev_code, entry_index=k, stride=stride, mantra=mantra)
             yield k, curr_code, expr
             prev_code = curr_code
 
@@ -1068,11 +1173,14 @@ class DatabaseManager:
                     """
                     INSERT INTO chunk_db.generation_batches (
                         id, created_at, starting_code, requested_entries,
-                        first_sequence, last_sequence, mantra_text, mantra_id
+                        first_sequence, last_sequence, mantra_text, mantra_id,
+                        progression_mode, stride
                     )
                     SELECT
                         b.id, b.created_at, b.starting_code, b.requested_entries,
-                        b.first_sequence, b.last_sequence, '', cm.id
+                        b.first_sequence, b.last_sequence, '', cm.id,
+                        COALESCE(b.progression_mode, 'alpha_bijective'),
+                        COALESCE(b.stride, 1)
                     FROM main.generation_batches b
                     LEFT JOIN main.mantras m ON b.mantra_id = m.id
                     LEFT JOIN chunk_db.mantras cm ON cm.text = COALESCE(NULLIF(b.mantra_text, ''), m.text, '')
@@ -1501,7 +1609,10 @@ class DatabaseManager:
                 join_clause = ""
 
             src_cursor.execute(
-                f"SELECT b.id, b.created_at, b.starting_code, b.requested_entries, b.first_sequence, b.last_sequence, {mantra_expr} "
+                f"SELECT b.id, b.created_at, b.starting_code, b.requested_entries, b.first_sequence, b.last_sequence, "
+                f"{'COALESCE(b.progression_mode, \"alpha_bijective\")' if 'progression_mode' in src_cols else '\"alpha_bijective\"'} AS progression_mode, "
+                f"{'COALESCE(b.stride, 1)' if 'stride' in src_cols else '1'} AS stride, "
+                f"{mantra_expr} "
                 f"FROM generation_batches b{join_clause} ORDER BY b.id ASC;"
             )
             batches_to_import = src_cursor.fetchall()
@@ -1520,8 +1631,9 @@ class DatabaseManager:
                         dest_cursor.execute(
                             """
                             INSERT INTO generation_batches (
-                                created_at, starting_code, requested_entries, first_sequence, last_sequence, mantra_text, mantra_id
-                            ) VALUES (?, ?, ?, ?, ?, '', ?)
+                                created_at, starting_code, requested_entries, first_sequence, last_sequence,
+                                mantra_text, mantra_id, progression_mode, stride
+                            ) VALUES (?, ?, ?, ?, ?, '', ?, ?, ?)
                             """,
                             (
                                 batch_row["created_at"],
@@ -1530,6 +1642,8 @@ class DatabaseManager:
                                 batch_row["first_sequence"],
                                 batch_row["last_sequence"],
                                 mantra_id,
+                                batch_row["progression_mode"] or "alpha_bijective",
+                                int(batch_row["stride"] or 1),
                             ),
                         )
                         imported_batches += 1
@@ -1545,3 +1659,195 @@ class DatabaseManager:
             src_conn.close()
 
         return imported_batches, imported_entries
+
+    # ------------------------------------------------------------------
+    # v5.0 Named Custom Templates, Crash-Safe Checkpoints & Chain Auditor
+    # ------------------------------------------------------------------
+
+    def save_custom_template(self, name: str, template: str) -> None:
+        from core.expression_formatter import validate_expression_template
+
+        clean_name = (name or "").strip()
+        if not clean_name:
+            raise ValueError("Template name cannot be empty.")
+        valid_tmpl = validate_expression_template(template)
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self.connection_scope() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                """
+                INSERT INTO expression_templates (name, template, created_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(name) DO UPDATE SET template = excluded.template, created_at = excluded.created_at
+                """,
+                (clean_name, valid_tmpl, now_str),
+            )
+            conn.commit()
+
+    def get_custom_templates(self) -> List[Dict[str, str]]:
+        with self.connection_scope() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT name, template, created_at FROM expression_templates ORDER BY name ASC;")
+            return [dict(r) for r in cur.fetchall()]
+
+    def delete_custom_template(self, name: str) -> bool:
+        clean_name = (name or "").strip()
+        with self.connection_scope() as conn:
+            cur = conn.cursor()
+            cur.execute("DELETE FROM expression_templates WHERE name = ?;", (clean_name,))
+            deleted = cur.rowcount > 0
+            conn.commit()
+            return deleted
+
+    def save_auto_checkpoint(
+        self,
+        starting_code: str,
+        count: int,
+        progression_mode: str = "alpha_bijective",
+        stride: int = 1,
+        mantra_text: str = "",
+        cycles_completed: int = 0,
+        total_generated: int = 0,
+    ) -> None:
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self.connection_scope() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                """
+                INSERT INTO session_checkpoints (
+                    id, active, starting_code, count_str, progression_mode, stride,
+                    mantra_text, cycles_completed, total_generated_str, updated_at
+                ) VALUES (1, 1, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    active = 1,
+                    starting_code = excluded.starting_code,
+                    count_str = excluded.count_str,
+                    progression_mode = excluded.progression_mode,
+                    stride = excluded.stride,
+                    mantra_text = excluded.mantra_text,
+                    cycles_completed = excluded.cycles_completed,
+                    total_generated_str = excluded.total_generated_str,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    starting_code,
+                    str(int(count)),
+                    (progression_mode or "alpha_bijective").strip().lower(),
+                    max(1, int(stride)),
+                    mantra_text or "",
+                    int(cycles_completed),
+                    str(int(total_generated)),
+                    now_str,
+                ),
+            )
+            conn.commit()
+
+    def clear_auto_checkpoint(self) -> None:
+        with self.connection_scope() as conn:
+            cur = conn.cursor()
+            cur.execute("UPDATE session_checkpoints SET active = 0 WHERE id = 1;")
+            conn.commit()
+
+    def get_auto_checkpoint(self) -> Optional[Dict[str, Any]]:
+        with self.connection_scope() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT * FROM session_checkpoints WHERE id = 1 AND active = 1;")
+            row = cur.fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["count"] = int(d.get("count_str") or 100)
+            d["total_generated"] = int(d.get("total_generated_str") or 0)
+            return d
+
+    def audit_chain_continuity(
+        self,
+        include_shards: bool = True,
+        progress_callback: Optional[Callable[[int, int, str], None]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Audit saved batches chronologically (archived chunks -> active DB) for:
+        1) Exact O(1) first/last sequence math parity under batch progression_mode & stride.
+        2) Consecutive chain continuity (batch[i].last_sequence == batch[i+1].starting_code).
+        """
+        from core.sequence_generator import lookup_code_at_offset
+
+        sources: List[Tuple[str, str]] = []
+        if include_shards and not self.is_shard:
+            for shard in self.get_shards():
+                if shard.get("exists") and os.path.isfile(shard["resolved_path"]):
+                    sources.append((shard["chunk_filename"], shard["resolved_path"]))
+        sources.append(("Active Database", self.db_path))
+
+        all_batches: List[Dict[str, Any]] = []
+        for label, path in sources:
+            mgr = self if path == self.db_path else DatabaseManager(db_path=path, is_shard=True)
+            with mgr.connection_scope() as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    """
+                    SELECT id, created_at, starting_code, requested_entries, first_sequence, last_sequence,
+                           COALESCE(progression_mode, 'alpha_bijective') AS progression_mode,
+                           COALESCE(stride, 1) AS stride
+                    FROM generation_batches
+                    ORDER BY id ASC;
+                    """
+                )
+                for row in cur.fetchall():
+                    d = dict(row)
+                    d["requested_entries"] = _decode_db_count(d.get("requested_entries", 0))
+                    d["source"] = label
+                    all_batches.append(d)
+
+        total = len(all_batches)
+        math_errors: List[Dict[str, Any]] = []
+        chain_breaks: List[Dict[str, Any]] = []
+        total_entries_verified = 0
+        prev_batch: Optional[Dict[str, Any]] = None
+
+        for i, b in enumerate(all_batches):
+            cnt = int(b["requested_entries"])
+            mode = b.get("progression_mode") or "alpha_bijective"
+            stride = max(1, int(b.get("stride") or 1))
+            total_entries_verified += cnt
+            try:
+                exp_first, _, _ = lookup_code_at_offset(b["starting_code"], 1, mode=mode, stride=stride)
+                exp_last, _, _ = lookup_code_at_offset(b["starting_code"], cnt, mode=mode, stride=stride)
+                if exp_first != b["first_sequence"] or exp_last != b["last_sequence"]:
+                    math_errors.append({
+                        "batch_id": b["id"],
+                        "source": b["source"],
+                        "starting_code": b["starting_code"],
+                        "expected_first": exp_first,
+                        "actual_first": b["first_sequence"],
+                        "expected_last": exp_last,
+                        "actual_last": b["last_sequence"],
+                    })
+            except Exception as exc:
+                math_errors.append({
+                    "batch_id": b["id"],
+                    "source": b["source"],
+                    "starting_code": b["starting_code"],
+                    "error": str(exc),
+                })
+
+            if prev_batch is not None and prev_batch["last_sequence"] != b["starting_code"]:
+                chain_breaks.append({
+                    "prev_batch_id": prev_batch["id"],
+                    "prev_last_sequence": prev_batch["last_sequence"],
+                    "next_batch_id": b["id"],
+                    "next_starting_code": b["starting_code"],
+                    "next_source": b["source"],
+                })
+            prev_batch = b
+
+            if progress_callback and (i % 100 == 0 or i + 1 == total):
+                progress_callback(i + 1, max(1, total), f"Auditing batch {i + 1:,} / {total:,}...")
+
+        return {
+            "total_batches": total,
+            "total_entries": total_entries_verified,
+            "math_errors": math_errors,
+            "chain_breaks": chain_breaks,
+            "is_clean": (len(math_errors) == 0 and len(chain_breaks) == 0),
+        }

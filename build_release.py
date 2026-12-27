@@ -9,8 +9,10 @@ Pipeline:
 5. Build the standalone frameless Fluent PySide6 installer wrapping the payload into release/.
 """
 
+import argparse
 import importlib.util
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -21,7 +23,19 @@ ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-from core.version import APP_DEVELOPER, APP_NAME, APP_VERSION
+from core.version import APP_DEVELOPER, APP_NAME, APP_VERSION, get_runtime_arch
+
+
+def resolve_target_arch(arch: str = "auto") -> str:
+    """Resolve explicit ('x64' / 'arm64') or host-detected target architecture."""
+    cleaned = (arch or "auto").strip().lower()
+    if cleaned in ("auto", ""):
+        return get_runtime_arch()
+    if cleaned in ("arm64", "aarch64"):
+        return "arm64"
+    if cleaned in ("x64", "amd64", "x86_64"):
+        return "x64"
+    raise ValueError(f"Unsupported Windows build architecture: {arch}")
 
 
 def _parse_version_tuple(version_str: str) -> Tuple[int, int, int, int]:
@@ -133,10 +147,13 @@ def run_step(cmd: List[str], label: str) -> None:
     subprocess.check_call(cmd, cwd=ROOT_DIR)
 
 
-def build_release() -> str:
+def build_release(arch: str = "auto") -> str:
     t0 = time.perf_counter()
+    target_arch = resolve_target_arch(arch)
+    arch_suffix = "_ARM64" if target_arch == "arm64" else ""
+    setup_name = f"AlphaNumericPatternSeries_Setup{arch_suffix}"
     iscc_path = check_dependencies()
-    print(f"Using Inno Setup Compiler: {iscc_path}")
+    print(f"Using Inno Setup Compiler: {iscc_path} (Target Arch: {target_arch})")
 
     ensure_brand_assets()
 
@@ -151,15 +168,15 @@ def build_release() -> str:
 
     write_version_info_file(
         app_ver_file,
-        file_description=APP_NAME,
+        file_description=f"{APP_NAME} ({target_arch.upper()})",
         internal_name="AlphaNumericPatternSeries",
         original_filename="AlphaNumericPatternSeries.exe",
     )
     write_version_info_file(
         setup_ver_file,
-        file_description=f"{APP_NAME} Setup",
-        internal_name="AlphaNumericPatternSeries_Setup",
-        original_filename="AlphaNumericPatternSeries_Setup.exe",
+        file_description=f"{APP_NAME} Setup ({target_arch.upper()})",
+        internal_name=setup_name,
+        original_filename=f"{setup_name}.exe",
     )
 
     # Step 2: Package main app in PyInstaller --onedir mode
@@ -175,13 +192,13 @@ def build_release() -> str:
             os.path.join(build_rel_dir, "app_work"),
             "AlphaNumericPatternSeries_onedir.spec",
         ],
-        "[2/5] Building main application (--onedir mode)",
+        f"[2/5] Building main application (--onedir mode, {target_arch})",
     )
 
     # Step 3: Compile silent Inno Setup payload wrapping --onedir output
     run_step(
-        [iscc_path, "installer_payload.iss"],
-        "[3/5] Compiling silent Inno Setup payload (installer_payload.iss)",
+        [iscc_path, f"/DTargetArch={target_arch}", "installer_payload.iss"],
+        f"[3/5] Compiling silent Inno Setup payload (installer_payload.iss, {target_arch})",
     )
 
     payload_exe = os.path.join(build_rel_dir, "payload_setup.exe")
@@ -201,7 +218,7 @@ def build_release() -> str:
             "--onefile",
             "--windowed",
             "--name",
-            "AlphaNumericPatternSeries_Setup",
+            setup_name,
             "--icon",
             ico_abs,
             "--version-file",
@@ -220,10 +237,10 @@ def build_release() -> str:
             f"{png_abs}{sep}assets",
             os.path.join(ROOT_DIR, "installer_gui", "installer_app.py"),
         ],
-        "[4/5] Packaging frameless Windows 11 Setup.exe -> release/",
+        f"[4/5] Packaging frameless Windows 11 {setup_name}.exe -> release/",
     )
 
-    final_setup = os.path.join(release_dir, "AlphaNumericPatternSeries_Setup.exe")
+    final_setup = os.path.join(release_dir, f"{setup_name}.exe")
     if not os.path.isfile(final_setup):
         raise FileNotFoundError(f"Final setup executable missing: {final_setup}")
 
@@ -235,8 +252,16 @@ def build_release() -> str:
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Build Windows Setup Installer (x64 / arm64).")
+    parser.add_argument(
+        "--arch",
+        default="auto",
+        choices=("auto", "x64", "arm64"),
+        help="Target Windows architecture (default: auto-detect host CPU).",
+    )
+    args = parser.parse_args()
     try:
-        build_release()
+        build_release(arch=args.arch)
     except Exception as exc:
         print(f"\nBUILD ERROR: {exc}", file=sys.stderr)
         sys.exit(1)

@@ -92,8 +92,8 @@ The application generates alphanumeric sequences using Excel-style column progre
     - Deduplicates repeated Mantra strings into a shared `mantras` table (~60% space reduction).
     - Automatically archives older batches into compact, self-contained SQLite chunk files (`chunks/series_chunk_0001.sqlite3`, etc.) once configurable batch-count (default 25,000) or file-size (default 10 MB) limits are reached.
     - Switch seamlessly between **Active Database** and any **Archived Chunk** inside the Database Viewer, or load batches from any chunk directly back into the main table.
-  - **O(1) Virtual Batch Inspector**: Double-click any batch (of any unlimited size — Billions, Trillions, Quadrillions+) to inspect pages of 10,000 entries instantaneously, jump directly to any entry index with `BigIntSpinBox`, search, or stream bounded `From #`–`To #` slices or full batches to TXT/CSV with progress tracking.
-  - **Live Hardware Telemetry & In-App Updater (v4.0)**: View live CPU, RAM, GPU, and HDD percentages/temperatures in the Top Header strip (`HardwareTelemetryPill`), peek any `#N` offset in `O(1)` time, pick saved Mantras from history, right-click table rows to copy values, and check/download/install updates directly inside the **About** view.
+  - **O(1) Virtual Batch Inspector**: Double-click any batch (of any unlimited size — Billions, Trillions, Quadrillions+) to inspect pages of 10,000 entries instantaneously, jump directly to any entry index with `BigIntSpinBox`, search, or stream bounded `From #`–`To #` slices (with optional `.gz` compression, multi-part splitting & `.sha256` manifest) to TXT/CSV/JSONL with progress tracking.
+  - **Multi-Architecture, Telemetry & Chain Continuity (v5.0)**: View live CPU, RAM, GPU, and HDD percentages/temperatures (`HardwareTelemetryPill`) plus Compute CPU%/RAM% charts & benchmarks, pick saved Mantras or custom expression templates, switch independent parallel **Workspace Tabs**, choose Bijective A–Z / Zero-Padded Numeric / Base-36 modes with custom stride, compute reverse code distances (`Find Δ`), recover interrupted Autonomous runs via SQLite checkpoints, audit entire DB + chunk linkage (`Audit Chain...`), and auto-update matching Windows x64, Windows ARM64, Ubuntu `.deb`, or macOS `.dmg` releases.
   - Search batches by ID, starting code, mantra text, or sequence; filter by starting code; sort by date, total entries, or starting code; delete batches safely with cascade confirmation.
 
 - **Export and Clipboard**:
@@ -270,8 +270,9 @@ pyinstaller --noconfirm --name "AlphaNumericPatternSeries" --windowed --onefile 
 ### Developer & Repository
 - **Developer:** Chotu TPP
 - **GitHub Repository:** https://github.com/tom123451989/AlphaNumericPatternSeries
-- **Automated Cross-Platform Releases (`.github/workflows/release.yml`):** Pushing a version tag (`v*`, e.g., `v1.0.0`) automatically builds and publishes GitHub Release installers for:
-  - **Windows:** `AlphaNumericPatternSeries_Setup.exe` & `AlphaNumericPatternSeries_Portable_Win64.zip`
+- **Automated Cross-Platform Releases (`.github/workflows/release.yml`):** Pushing a version tag (`v*`, e.g., `v5.0.0`) automatically builds and publishes GitHub Release installers for:
+  - **Windows (x64):** `AlphaNumericPatternSeries_Setup.exe`, `AlphaNumericPatternSeries.exe`, & `AlphaNumericPatternSeries_Portable_Win64.zip`
+  - **Windows (ARM64 / Snapdragon):** `AlphaNumericPatternSeries_Setup_ARM64.exe`, `AlphaNumericPatternSeries_ARM64.exe`, & `AlphaNumericPatternSeries_Portable_WinARM64.zip`
   - **Ubuntu / Debian Linux:** `AlphaNumericPatternSeries_<version>_Ubuntu_amd64.deb` & `AlphaNumericPatternSeries_Portable_Ubuntu_x64.tar.gz`
   - **macOS:** `AlphaNumericPatternSeries_macOS_Installer.dmg` & `AlphaNumericPatternSeries_Portable_macOS.zip`
 

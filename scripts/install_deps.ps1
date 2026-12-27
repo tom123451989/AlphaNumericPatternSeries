@@ -17,6 +17,10 @@ param(
 )
 
 $ErrorActionPreference = "Continue"
+$ArchToken = if (
+    ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq [System.Runtime.InteropServices.Architecture]::Arm64) -or
+    ($env:PROCESSOR_ARCHITECTURE -eq "ARM64")
+) { "arm64" } else { "x64" }
 
 function Refresh-PathEnv {
     $machinePath = [System.Environment]::GetEnvironmentVariable("Path", "Machine")
@@ -26,7 +30,8 @@ function Refresh-PathEnv {
 
 function Test-VCRedist {
     $dllPath = Join-Path $env:SystemRoot "System32\vcruntime140.dll"
-    $regKey = "HKLM:\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64"
+    $regSub = if ($ArchToken -eq "arm64") { "ARM64" } else { "x64" }
+    $regKey = "HKLM:\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\$regSub"
     $regInstalled = $false
     if (Test-Path $regKey) {
         try {
@@ -86,23 +91,25 @@ Write-Host "============================================================" -Foreg
 Write-Host " AlphaNumeric Pattern Series Generator - Dependency Setup" -ForegroundColor Cyan
 Write-Host "============================================================" -ForegroundColor Cyan
 
-# 1. Visual C++ Redistributable (x64)
+# 1. Visual C++ Redistributable (x64 / ARM64)
 if ($InstallVCRedist) {
     if ($hasVC) {
-        Write-Host "[OK] Microsoft Visual C++ x64 Runtime is already installed." -ForegroundColor Green
+        Write-Host "[OK] Microsoft Visual C++ $ArchToken Runtime is already installed." -ForegroundColor Green
     } else {
-        Write-Host "[*] Installing Microsoft Visual C++ 2015-2022 Redistributable (x64)..." -ForegroundColor Yellow
+        Write-Host "[*] Installing Microsoft Visual C++ 2015-2022 Redistributable ($ArchToken)..." -ForegroundColor Yellow
         $winget = Get-Command winget -ErrorAction SilentlyContinue
+        $vcPkgId = if ($ArchToken -eq "arm64") { "Microsoft.VCRedist.2015+.arm64" } else { "Microsoft.VCRedist.2015+.x64" }
+        $vcUrlName = if ($ArchToken -eq "arm64") { "vc_redist.arm64.exe" } else { "vc_redist.x64.exe" }
         $installed = $false
         if ($winget) {
-            & $winget.Source install --id Microsoft.VCRedist.2015+.x64 --silent --accept-package-agreements --accept-source-agreements
+            & $winget.Source install --id $vcPkgId --silent --accept-package-agreements --accept-source-agreements
             if ($LASTEXITCODE -eq 0 -or (Test-VCRedist)) { $installed = $true }
         }
         if (-not $installed) {
-            $tmpVc = Join-Path $env:TEMP "vc_redist.x64.exe"
+            $tmpVc = Join-Path $env:TEMP $vcUrlName
             try {
                 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-                Invoke-WebRequest -Uri "https://aka.ms/vs/17/release/vc_redist.x64.exe" -OutFile $tmpVc -UseBasicParsing
+                Invoke-WebRequest -Uri "https://aka.ms/vs/17/release/$vcUrlName" -OutFile $tmpVc -UseBasicParsing
                 Start-Process -FilePath $tmpVc -ArgumentList "/install", "/quiet", "/norestart" -Wait
                 Remove-Item $tmpVc -Force -ErrorAction SilentlyContinue
             } catch {
@@ -128,10 +135,11 @@ if ($InstallPython) {
             if ($pyInfo) { $pyInstalled = $true }
         }
         if (-not $pyInstalled) {
-            $tmpPy = Join-Path $env:TEMP "python-3.13.7-amd64.exe"
+            $pyInstallerFile = if ($ArchToken -eq "arm64") { "python-3.13.7-arm64.exe" } else { "python-3.13.7-amd64.exe" }
+            $tmpPy = Join-Path $env:TEMP $pyInstallerFile
             try {
                 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-                Invoke-WebRequest -Uri "https://www.python.org/ftp/python/3.13.7/python-3.13.7-amd64.exe" -OutFile $tmpPy -UseBasicParsing
+                Invoke-WebRequest -Uri "https://www.python.org/ftp/python/3.13.7/$pyInstallerFile" -OutFile $tmpPy -UseBasicParsing
                 Start-Process -FilePath $tmpPy -ArgumentList "/quiet", "InstallAllUsers=0", "PrependPath=1", "Include_pip=1", "Include_test=0" -Wait
                 Remove-Item $tmpPy -Force -ErrorAction SilentlyContinue
                 Refresh-PathEnv

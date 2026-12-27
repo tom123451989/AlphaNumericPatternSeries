@@ -36,11 +36,14 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QSlider,
     QSpinBox,
     QStackedWidget,
     QStatusBar,
     QSystemTrayIcon,
+    QTabBar,
     QTableView,
     QVBoxLayout,
     QWidget,
@@ -52,9 +55,16 @@ from core.expression_formatter import (
     format_expression,
     validate_expression_template,
 )
-from core.sequence_generator import MAX_ENTRIES_LIMIT, format_scale_label, parse_large_count, split_start_code
+from core.sequence_generator import (
+    MAX_ENTRIES_LIMIT,
+    PROGRESSION_MODES,
+    format_scale_label,
+    parse_large_count,
+    split_code_for_mode,
+    split_start_code,
+)
 from core.system_power import build_shutdown_command, execute_system_shutdown, format_countdown
-from core.version import APP_DEVELOPER, APP_NAME, APP_VERSION, RELEASES_API_URL
+from core.version import APP_DEVELOPER, APP_NAME, APP_VERSION, RELEASES_API_URL, get_platform_arch_label
 from database.database_manager import DatabaseManager
 from ui.about_dialog import AboutDialog, DocumentationDialog, ReleaseUpdateWidget, resolve_asset_file
 from ui.batch_detail_window import BatchDetailWindow
@@ -65,11 +75,14 @@ from ui.db_chunks_dialog import DbChunksDialog, _fmt_size
 from ui.fluent_widgets import (
     BigIntSpinBox,
     CommandPaletteOverlay,
+    CustomTemplatesDialog,
     HardwareTelemetryPill,
     ModularCard,
     NavigationRail,
     OffsetCalculatorDialog,
     RangeExportDialog,
+    ReverseLookupDialog,
+    TelemetryHistoryChart,
     TelemetryTile,
     ThroughputSparkline,
     ToastManager,
@@ -88,6 +101,8 @@ from ui.styles import (
 )
 from ui.table_models import BatchSummaryTableModel, SequenceCellDelegate, SpreadsheetTableModel
 from ui.workers import (
+    BenchmarkWorker,
+    ChainAuditWorker,
     CloudBackupWorker,
     DatabaseSaveWorker,
     DatabaseStatsWorker,
@@ -111,8 +126,8 @@ class MainWindow(QMainWindow):
         self._async_hydration = async_hydration
 
         self.setWindowTitle("AlphaNumeric Pattern Series Generator")
-        self.resize(1260, 860)
-        self.setMinimumSize(940, 700)
+        self.resize(1380, 920)
+        self.setMinimumSize(1020, 760)
 
         # State tracking (Dark mode primary by default per DESIGN.md)
         saved_theme = self.db_manager.get_setting("theme_mode", default="dark")
@@ -128,10 +143,21 @@ class MainWindow(QMainWindow):
         self.cloud_backup_worker: Optional[CloudBackupWorker] = None
         self.hydration_worker: Optional[StartupHydrationWorker] = None
         self.hw_worker: Optional[HardwareMonitorWorker] = None
+        self.bench_worker: Optional[BenchmarkWorker] = None
+        self.audit_worker: Optional[ChainAuditWorker] = None
         self.tray_icon: Optional[QSystemTrayIcon] = None
         self.notes_window: Optional[NotesWindow] = None
         self._gen_started_at: float = 0.0
         self._last_cloud_mirror_time: float = 0.0
+        self._tab_states: List[Dict[str, Any]] = []
+        self._active_tab_idx: int = 0
+        self.current_progression_mode: str = self.db_manager.get_setting(
+            "progression_mode", default="alpha_bijective"
+        ) or "alpha_bijective"
+        try:
+            self.current_stride: int = max(1, int(self.db_manager.get_setting("progression_stride", default="1")))
+        except ValueError:
+            self.current_stride = 1
 
         # Embedded database browser state
         self._db_page_size: int = 25
@@ -209,9 +235,14 @@ class MainWindow(QMainWindow):
         else:
             self._load_existing_database_state()
             self._load_embedded_notes()
+            self._check_startup_checkpoint(self.db_manager.get_auto_checkpoint())
 
         # Keyboard shortcuts
         QShortcut(QKeySequence("Ctrl+C"), self, self._on_copy_shortcut)
+        QShortcut(QKeySequence("Ctrl+G"), self, self.generate_series)
+        QShortcut(QKeySequence("Ctrl+S"), self, self.save_to_database)
+        QShortcut(QKeySequence("Ctrl+J"), self, self.open_offset_calculator)
+        QShortcut(QKeySequence("Ctrl+D"), self, self.open_reverse_lookup)
         QShortcut(QKeySequence("Return"), self, self._on_return_pressed)
         QShortcut(QKeySequence("Ctrl+B"), self, self.nav_rail.toggle_collapsed)
         QShortcut(QKeySequence("Ctrl+K"), self, self.open_command_palette)
@@ -324,17 +355,64 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _build_generator_page(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+
         page = QWidget()
+        page.setStyleSheet("background: transparent;")
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(24, 16, 24, 16)
-        layout.setSpacing(16)
+        layout.setContentsMargins(20, 10, 20, 12)
+        layout.setSpacing(10)
+
+        # Multi-Tab Workspace Strip (independent inputs sharing SQLite DB)
+        tabs_row = QHBoxLayout()
+        tabs_row.setSpacing(8)
+        self.workspace_tab_bar = QTabBar()
+        self.workspace_tab_bar.setTabsClosable(True)
+        self.workspace_tab_bar.setExpanding(False)
+        self.workspace_tab_bar.addTab("Workspace 1")
+        self.workspace_tab_bar.currentChanged.connect(self._on_workspace_tab_changed)
+        self.workspace_tab_bar.tabCloseRequested.connect(self._close_workspace_tab)
+        tabs_row.addWidget(self.workspace_tab_bar)
+
+        self.add_tab_btn = QPushButton("+ New Tab")
+        self.add_tab_btn.setObjectName("PresetChipBtn")
+        self.add_tab_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.add_tab_btn.setToolTip("Open an independent parallel Workspace tab")
+        self.add_tab_btn.clicked.connect(lambda: self.add_workspace_tab())
+        tabs_row.addWidget(self.add_tab_btn)
+        tabs_row.addStretch()
+        layout.addLayout(tabs_row)
+
+        # Crash-Safe Auto-Chain Recovery Banner (visible only when an interrupted checkpoint exists)
+        self.checkpoint_banner = QFrame()
+        self.checkpoint_banner.setObjectName("PreviewCard")
+        self.checkpoint_banner.setVisible(False)
+        ckpt_row = QHBoxLayout(self.checkpoint_banner)
+        ckpt_row.setContentsMargins(14, 8, 14, 8)
+        ckpt_row.setSpacing(10)
+        self.checkpoint_lbl = QLabel("")
+        self.checkpoint_lbl.setWordWrap(True)
+        ckpt_row.addWidget(self.checkpoint_lbl, stretch=1)
+        self.resume_ckpt_btn = QPushButton("Resume Chain")
+        self.resume_ckpt_btn.setObjectName("SuccessButton")
+        self.resume_ckpt_btn.clicked.connect(self._resume_from_checkpoint)
+        ckpt_row.addWidget(self.resume_ckpt_btn)
+        self.dismiss_ckpt_btn = QPushButton("Dismiss")
+        self.dismiss_ckpt_btn.clicked.connect(self._dismiss_checkpoint)
+        ckpt_row.addWidget(self.dismiss_ckpt_btn)
+        layout.addWidget(self.checkpoint_banner)
 
         # Top Bento Row: Parameters Card (left) + Live Formula & Telemetry Card (right)
         top_bento = QHBoxLayout()
         top_bento.setSpacing(16)
 
         # --- Left Card: Sequence Inputs & Execution ---
-        input_card = ModularCard("Sequence Parameters", "Configure", padding=16, spacing=12)
+        input_card = ModularCard("Sequence Parameters", "Configure", padding=14, spacing=8)
+        input_card.setMinimumHeight(340)
 
         # Mantra / Document Text Row
         mantra_row = QHBoxLayout()
@@ -345,16 +423,13 @@ class MainWindow(QMainWindow):
         mantra_lbl = QLabel("Mantra or Doc Text")
         mantra_lbl.setObjectName("SectionHeader")
         self.mantra_input = QLineEdit()
-        self.mantra_input.setPlaceholderText("Enter alphanumeric mantra or document text...")
+        self.mantra_input.setMinimumHeight(34)
+        self.mantra_input.setPlaceholderText("Enter alphanumeric mantra or document text (auto-saved)...")
         saved_mantra = self.db_manager.get_setting("mantra_text", default="")
         self.mantra_input.setText(saved_mantra)
         self.mantra_input.textChanged.connect(self._on_mantra_text_changed)
-        mantra_hint = QLabel("Persisted across sessions & DB batches")
-        mantra_hint.setObjectName("HeaderSubtitle")
-        mantra_hint.setWordWrap(True)
         mantra_col.addWidget(mantra_lbl)
         mantra_col.addWidget(self.mantra_input)
-        mantra_col.addWidget(mantra_hint)
         mantra_row.addLayout(mantra_col, stretch=3)
 
         mantra_action_col = QVBoxLayout()
@@ -365,12 +440,12 @@ class MainWindow(QMainWindow):
         mantra_btns_row = QHBoxLayout()
         mantra_btns_row.setSpacing(6)
         self.save_mantra_btn = QPushButton("Save Mantra")
-        self.save_mantra_btn.setMinimumHeight(36)
+        self.save_mantra_btn.setMinimumHeight(34)
         self.save_mantra_btn.clicked.connect(self._manual_save_mantra)
         mantra_btns_row.addWidget(self.save_mantra_btn)
 
         self.mantra_preset_combo = QComboBox()
-        self.mantra_preset_combo.setMinimumHeight(36)
+        self.mantra_preset_combo.setMinimumHeight(34)
         self.mantra_preset_combo.setMinimumWidth(125)
         self.mantra_preset_combo.setToolTip("Reuse previously saved Mantra / Doc Text from database")
         self.mantra_preset_combo.currentIndexChanged.connect(self._on_mantra_preset_selected)
@@ -378,9 +453,9 @@ class MainWindow(QMainWindow):
 
         self.mantra_status_lbl = QLabel("Auto-saved to DB")
         self.mantra_status_lbl.setObjectName("HeaderSubtitle")
+        self.mantra_status_lbl.setVisible(False)
         mantra_action_col.addWidget(mantra_action_lbl)
         mantra_action_col.addLayout(mantra_btns_row)
-        mantra_action_col.addWidget(self.mantra_status_lbl)
         mantra_row.addLayout(mantra_action_col, stretch=2)
 
         input_card.body_layout.addLayout(mantra_row)
@@ -394,15 +469,15 @@ class MainWindow(QMainWindow):
         start_lbl = QLabel("Starting Value")
         start_lbl.setObjectName("SectionHeader")
         self.start_input = QLineEdit()
+        self.start_input.setMinimumHeight(34)
         self.start_input.setObjectName("CodeInput")
         self.start_input.setText("A1JAVRIP")
-        self.start_input.setPlaceholderText("Enter starting code (e.g. A1JAVRIP)")
+        self.start_input.setPlaceholderText("Enter starting code (e.g. A1JAVRIP, A1A, ABC123XYZ)")
+        self.start_input.setToolTip("Examples: A1JAVRIP, A1A, A1Z, ABC123XYZ, SER0001")
         self.start_input.textChanged.connect(self._on_start_value_changed)
-        start_hint = QLabel("Examples: A1JAVRIP, A1A, A1Z, ABC123XYZ")
-        start_hint.setObjectName("HeaderSubtitle")
         start_col.addWidget(start_lbl)
         start_col.addWidget(self.start_input)
-        start_col.addWidget(start_hint)
+        start_col.addStretch()
         params_row.addLayout(start_col, stretch=3)
 
         count_col = QVBoxLayout()
@@ -418,6 +493,7 @@ class MainWindow(QMainWindow):
         count_hdr.addWidget(self.count_scale_lbl)
 
         self.count_input = BigIntSpinBox()
+        self.count_input.setMinimumHeight(34)
         self.count_input.setRange(1, None)
         initial_count = 1000
         saved_count_raw = self.db_manager.get_setting("last_entries_count", default="")
@@ -461,7 +537,7 @@ class MainWindow(QMainWindow):
 
         input_card.body_layout.addLayout(params_row)
 
-        # Expression Pattern Selector Row (Classic Knuth Arrow + Custom {CODE} Templates)
+        # Expression Pattern Selector + Template Library Row
         tmpl_row = QHBoxLayout()
         tmpl_row.setSpacing(8)
         tmpl_lbl = QLabel("Expression Pattern:")
@@ -493,7 +569,41 @@ class MainWindow(QMainWindow):
         self.template_input.textChanged.connect(self._on_custom_template_edited)
         tmpl_row.addWidget(self.template_input, stretch=2)
 
+        self.template_lib_btn = QPushButton("Library...")
+        self.template_lib_btn.setMinimumHeight(34)
+        self.template_lib_btn.setToolTip("Save or apply reusable custom expression templates ({CODE}, {INDEX}, {STEP}, {MANTRA})")
+        self.template_lib_btn.clicked.connect(self.open_templates_library)
+        tmpl_row.addWidget(self.template_lib_btn)
+
         input_card.body_layout.addLayout(tmpl_row)
+
+        # Progression Mode & Step Stride Row (v5.0 Multi-Mode O(1) Engine)
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(8)
+        mode_lbl = QLabel("Progression:")
+        mode_lbl.setObjectName("SectionHeader")
+        mode_row.addWidget(mode_lbl)
+
+        self.mode_combo = QComboBox()
+        for m_key, m_label in PROGRESSION_MODES:
+            self.mode_combo.addItem(m_label, m_key)
+        idx_m = self.mode_combo.findData(self.current_progression_mode)
+        if idx_m >= 0:
+            self.mode_combo.setCurrentIndex(idx_m)
+        self.mode_combo.currentIndexChanged.connect(self._on_progression_mode_changed)
+        mode_row.addWidget(self.mode_combo, stretch=1)
+
+        stride_lbl = QLabel("Stride:")
+        stride_lbl.setObjectName("SectionHeader")
+        mode_row.addWidget(stride_lbl)
+        self.stride_spin = QSpinBox()
+        self.stride_spin.setRange(1, 1_000_000)
+        self.stride_spin.setValue(self.current_stride)
+        self.stride_spin.setFixedWidth(92)
+        self.stride_spin.setToolTip("Step multiplier per generated entry (default: 1)")
+        self.stride_spin.valueChanged.connect(self._on_stride_changed)
+        mode_row.addWidget(self.stride_spin)
+        input_card.body_layout.addLayout(mode_row)
 
         # Focused Primary Action Strip (2 clean rows so zero labels ever truncate)
         primary_actions = QHBoxLayout()
@@ -585,7 +695,8 @@ class MainWindow(QMainWindow):
         top_bento.addWidget(input_card, stretch=3)
 
         # --- Right Card: Live Formula Anchor & Quick Tools ---
-        formula_card = ModularCard("Live Formula & Telemetry", "", padding=16, spacing=12)
+        formula_card = ModularCard("Live Formula & Telemetry", "", padding=14, spacing=10)
+        formula_card.setMinimumHeight(340)
 
         preview_frame = QFrame()
         preview_frame.setObjectName("PreviewCard")
@@ -675,15 +786,27 @@ class MainWindow(QMainWindow):
         self.cpu_cores_btn.setToolTip("Configure CPU cores and threads used for parallel generation")
         self.cpu_cores_btn.clicked.connect(self.open_cpu_cores_dialog)
         tools_row2.addWidget(self.cpu_cores_btn)
-
-        self.offset_calc_btn = QPushButton("Peek #N...")
-        self.offset_calc_btn.setMinimumHeight(34)
-        self.offset_calc_btn.setToolTip("Compute exact sequence code & formula at any index #N in O(1) time")
-        self.offset_calc_btn.clicked.connect(self.open_offset_calculator)
-        tools_row2.addWidget(self.offset_calc_btn)
         tools_row2.addStretch()
 
         formula_card.body_layout.addLayout(tools_row2)
+
+        tools_row3 = QHBoxLayout()
+        tools_row3.setSpacing(8)
+
+        self.offset_calc_btn = QPushButton("Peek #N...")
+        self.offset_calc_btn.setMinimumHeight(34)
+        self.offset_calc_btn.setToolTip("Compute exact sequence code & formula at any index #N in O(1) time (Ctrl+J)")
+        self.offset_calc_btn.clicked.connect(self.open_offset_calculator)
+        tools_row3.addWidget(self.offset_calc_btn)
+
+        self.reverse_calc_btn = QPushButton("Find Δ...")
+        self.reverse_calc_btn.setMinimumHeight(34)
+        self.reverse_calc_btn.setToolTip("O(L) reverse offset solver: compute exact distance between Start Code and Target Code (Ctrl+D)")
+        self.reverse_calc_btn.clicked.connect(self.open_reverse_lookup)
+        tools_row3.addWidget(self.reverse_calc_btn)
+        tools_row3.addStretch()
+
+        formula_card.body_layout.addLayout(tools_row3)
 
         top_bento.addWidget(formula_card, stretch=2)
         layout.addLayout(top_bento)
@@ -692,12 +815,23 @@ class MainWindow(QMainWindow):
         results_card = ModularCard(
             "Generated Series Spreadsheet (Latest at Top — Descending)",
             "Ready",
-            padding=16,
-            spacing=12,
+            padding=14,
+            spacing=10,
         )
+        results_card.setMinimumHeight(360)
         self.results_badge = results_card.badge_label
 
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(8)
+        self.table_filter_input = QLineEdit()
+        self.table_filter_input.setPlaceholderText("Filter displayed rows by sequence, text, or regex (e.g. ^A1JAV.*Z$)...")
+        self.table_filter_input.setClearButtonEnabled(True)
+        self.table_filter_input.textChanged.connect(self.table_model.set_display_filter)
+        filter_row.addWidget(self.table_filter_input, stretch=1)
+        results_card.body_layout.addLayout(filter_row)
+
         self.table_view = QTableView()
+        self.table_view.setMinimumHeight(200)
         self.table_view.setModel(self.table_model)
         self.sequence_delegate = SequenceCellDelegate(self.table_view)
         self.table_view.setItemDelegateForColumn(0, self.sequence_delegate)
@@ -751,7 +885,8 @@ class MainWindow(QMainWindow):
         results_card.body_layout.addLayout(export_bar)
         layout.addWidget(results_card, stretch=1)
 
-        return page
+        scroll.setWidget(page)
+        return scroll
 
     def _build_database_page(self) -> QWidget:
         page = QWidget()
@@ -818,6 +953,12 @@ class MainWindow(QMainWindow):
         refresh_btn.setMinimumHeight(34)
         refresh_btn.clicked.connect(self._refresh_embedded_database_page)
         actions_row.addWidget(refresh_btn)
+
+        audit_btn = QPushButton("Audit Chain...")
+        audit_btn.setMinimumHeight(34)
+        audit_btn.setToolTip("Audit batch linkage & sequence parity across Active DB and all archived chunks")
+        audit_btn.clicked.connect(self.audit_database_chain)
+        actions_row.addWidget(audit_btn)
 
         actions_row.addStretch()
         stats_card.body_layout.addLayout(actions_row)
@@ -988,6 +1129,20 @@ class MainWindow(QMainWindow):
         self.perf_sparkline = ThroughputSparkline()
         cpu_card.body_layout.addWidget(self.perf_sparkline)
 
+        self.hw_history_chart = TelemetryHistoryChart()
+        cpu_card.body_layout.addWidget(self.hw_history_chart)
+
+        bench_row = QHBoxLayout()
+        bench_row.setSpacing(10)
+        self.run_bench_btn = QPushButton("Run Multi-Core Benchmark")
+        self.run_bench_btn.setMinimumHeight(34)
+        self.run_bench_btn.clicked.connect(self.run_cpu_benchmark)
+        bench_row.addWidget(self.run_bench_btn)
+        self.bench_result_lbl = QLabel("Compare 1-core vs multi-core throughput (entries/sec)")
+        self.bench_result_lbl.setObjectName("HeaderSubtitle")
+        bench_row.addWidget(self.bench_result_lbl, stretch=1)
+        cpu_card.body_layout.addLayout(bench_row)
+
         slider_row = QHBoxLayout()
         slider_row.setSpacing(12)
         lbl = QLabel("Dedicated Parallel Cores:")
@@ -1049,7 +1204,7 @@ class MainWindow(QMainWindow):
             chip.setCursor(Qt.CursorShape.PointingHandCursor)
             chip.clicked.connect(lambda _chk=False, hv=h_val: self.shutdown_hours_spin.setValue(hv))
             shutdown_row.addWidget(chip)
-        self.perf_shutdown_btn = QPushButton("Arm Timed Save & Shutdown")
+        self.perf_shutdown_btn = QPushButton("Arm Timed Save && Shutdown")
         self.perf_shutdown_btn.setMinimumHeight(34)
         self.perf_shutdown_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.perf_shutdown_btn.clicked.connect(self.toggle_timed_shutdown)
@@ -1077,7 +1232,7 @@ class MainWindow(QMainWindow):
 
         about_card = ModularCard(
             APP_NAME,
-            f"v{APP_VERSION} · Developed by {APP_DEVELOPER}",
+            f"v{APP_VERSION} · {get_platform_arch_label()} · Developed by {APP_DEVELOPER}",
             padding=16,
             spacing=12,
         )
@@ -1182,6 +1337,8 @@ class MainWindow(QMainWindow):
             self.table_view.viewport().update()
         if hasattr(self, "perf_sparkline"):
             self.perf_sparkline.apply_theme(theme_mode, self.current_accent)
+        if hasattr(self, "hw_history_chart"):
+            self.hw_history_chart.apply_theme(theme_mode, self.current_accent)
         if hasattr(self, "hw_telemetry_pill"):
             self.hw_telemetry_pill.apply_theme(theme_mode, self.current_accent)
         self._apply_button_icons(theme_mode)
@@ -1262,7 +1419,11 @@ class MainWindow(QMainWindow):
             ("Toggle Auto Continuous Mode", "Auto", self.toggle_auto),
             ("Toggle Timed Save & Shutdown", "Power", self.toggle_timed_shutdown),
             ("Toggle Live Hardware Telemetry Pill", "Sensors", self.toggle_hw_telemetry),
-            ("Open O(1) Offset #N Calculator", "Peek", self.open_offset_calculator),
+            ("Open O(1) Offset #N Calculator", "Ctrl+J", self.open_offset_calculator),
+            ("Open Reverse Code Distance Solver (Find Δ)", "Ctrl+D", self.open_reverse_lookup),
+            ("Open Custom Expression Template Library", "Templates", self.open_templates_library),
+            ("Audit Database Chain Continuity...", "Audit", self.audit_database_chain),
+            ("Add Parallel Workspace Tab", "Tab", lambda: self.add_workspace_tab()),
             ("Export Custom Range Slice...", "Slice", self.export_range),
             ("Check for Updates (GitHub Releases)", "Update", self.check_for_updates),
             ("Copy Displayed Rows", "Ctrl+C", self.copy_rows),
@@ -1407,6 +1568,8 @@ class MainWindow(QMainWindow):
     def _on_hw_snapshot(self, snapshot) -> None:
         if hasattr(self, "hw_telemetry_pill"):
             self.hw_telemetry_pill.update_snapshot(snapshot)
+        if hasattr(self, "hw_history_chart"):
+            self.hw_history_chart.push_sample(getattr(snapshot, "cpu_pct", None), getattr(snapshot, "ram_pct", None))
 
     def toggle_hw_telemetry(self) -> None:
         if not hasattr(self, "hw_telemetry_strip"):
@@ -1429,9 +1592,267 @@ class MainWindow(QMainWindow):
         dlg = OffsetCalculatorDialog(
             start_value=self.start_input.text().strip() or "A1JAVRIP",
             template=tmpl,
+            mode=self.current_progression_mode,
+            stride=self.current_stride,
+            mantra=self.mantra_input.text().strip(),
             parent=self,
         )
         dlg.exec()
+
+    def open_reverse_lookup(self) -> None:
+        dlg = ReverseLookupDialog(
+            start_value=self.start_input.text().strip() or "A1JAVRIP",
+            mode=self.current_progression_mode,
+            stride=self.current_stride,
+            parent=self,
+        )
+        dlg.exec()
+
+    def open_templates_library(self) -> None:
+        dlg = CustomTemplatesDialog(self.db_manager, self.current_expression_template, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.selected_template:
+            custom_idx = self.template_combo.count() - 1
+            self.template_combo.blockSignals(True)
+            self.template_combo.setCurrentIndex(custom_idx)
+            self.template_combo.blockSignals(False)
+            self.template_input.setReadOnly(False)
+            self.template_input.setText(dlg.selected_template)
+            self._apply_expression_template(dlg.selected_template)
+
+    def _on_progression_mode_changed(self, index: int) -> None:
+        mode = str(self.mode_combo.itemData(index) or "alpha_bijective")
+        self.current_progression_mode = mode
+        self.db_manager.set_setting("progression_mode", mode)
+        self.table_model.set_format_context(
+            template=None if self.current_expression_template == DEFAULT_EXPRESSION_TEMPLATE else self.current_expression_template,
+            mantra=self.mantra_input.text().strip(),
+            stride=self.current_stride,
+            mode=mode,
+        )
+        self._update_preview()
+
+    def _on_stride_changed(self, value: int) -> None:
+        self.current_stride = max(1, int(value))
+        self.db_manager.set_setting("progression_stride", str(self.current_stride))
+        self.table_model.set_format_context(
+            template=None if self.current_expression_template == DEFAULT_EXPRESSION_TEMPLATE else self.current_expression_template,
+            mantra=self.mantra_input.text().strip(),
+            stride=self.current_stride,
+            mode=self.current_progression_mode,
+        )
+        self._update_preview()
+
+    # ------------------------------------------------------------------
+    # Multi-Tab Workspace & Crash-Safe Checkpoint Recovery (v5.0)
+    # ------------------------------------------------------------------
+
+    def _default_tab_state(self, title: str = "Workspace 1") -> Dict[str, Any]:
+        return {
+            "title": title,
+            "start": self.start_input.text().strip() or "A1JAVRIP",
+            "count": self.count_input.value(),
+            "count_disp": self.count_input.text(),
+            "mode": self.current_progression_mode,
+            "stride": self.current_stride,
+            "mantra": self.mantra_input.text(),
+            "template": self.current_expression_template,
+            "codes": list(self.table_model.codes) if not hasattr(self.table_model.codes, "total_entries") else self.table_model.codes,
+            "saved_id": self.current_batch_saved_id,
+        }
+
+    def _ensure_tab_states(self) -> None:
+        if not self._tab_states and hasattr(self, "workspace_tab_bar"):
+            self._tab_states = [self._default_tab_state(self.workspace_tab_bar.tabText(0) or "Workspace 1")]
+            self._active_tab_idx = 0
+
+    def _capture_active_tab_state(self) -> None:
+        self._ensure_tab_states()
+        if 0 <= self._active_tab_idx < len(self._tab_states):
+            st = self._tab_states[self._active_tab_idx]
+            st["start"] = self.start_input.text()
+            st["count"] = self.count_input.value()
+            st["count_disp"] = self.count_input.text()
+            st["mode"] = self.current_progression_mode
+            st["stride"] = self.current_stride
+            st["mantra"] = self.mantra_input.text()
+            st["template"] = self.current_expression_template
+            st["codes"] = self.table_model.codes
+            st["saved_id"] = self.current_batch_saved_id
+
+    def _restore_tab_state(self, st: Dict[str, Any]) -> None:
+        self.start_input.blockSignals(True)
+        self.start_input.setText(st.get("start", "A1JAVRIP"))
+        self.start_input.blockSignals(False)
+
+        self.count_input.blockSignals(True)
+        self.count_input.setDisplayText(int(st.get("count", 1000)), st.get("count_disp", ""))
+        self.count_input.blockSignals(False)
+        self.count_scale_lbl.setText(format_scale_label(self.count_input.value()))
+
+        self.current_progression_mode = st.get("mode", "alpha_bijective")
+        if hasattr(self, "mode_combo"):
+            idx_m = self.mode_combo.findData(self.current_progression_mode)
+            if idx_m >= 0:
+                self.mode_combo.blockSignals(True)
+                self.mode_combo.setCurrentIndex(idx_m)
+                self.mode_combo.blockSignals(False)
+
+        self.current_stride = max(1, int(st.get("stride", 1)))
+        if hasattr(self, "stride_spin"):
+            self.stride_spin.blockSignals(True)
+            self.stride_spin.setValue(self.current_stride)
+            self.stride_spin.blockSignals(False)
+
+        self.mantra_input.blockSignals(True)
+        self.mantra_input.setText(st.get("mantra", ""))
+        self.mantra_input.blockSignals(False)
+
+        self.current_expression_template = st.get("template", DEFAULT_EXPRESSION_TEMPLATE)
+        self.current_batch_saved_id = st.get("saved_id")
+        codes = st.get("codes") or []
+        self.table_model.set_format_context(
+            template=None if self.current_expression_template == DEFAULT_EXPRESSION_TEMPLATE else self.current_expression_template,
+            mantra=self.mantra_input.text().strip(),
+            stride=self.current_stride,
+            mode=self.current_progression_mode,
+        )
+        self.table_model.set_codes(codes)
+        self._update_preview()
+
+    def add_workspace_tab(self, start_value: str = "A1JAVRIP", title: Optional[str] = None) -> int:
+        self._ensure_tab_states()
+        self._capture_active_tab_state()
+        num = self.workspace_tab_bar.count() + 1
+        label = title or f"Workspace {num}"
+        new_state = {
+            "title": label,
+            "start": start_value,
+            "count": 1000,
+            "count_disp": "1,000",
+            "mode": "alpha_bijective",
+            "stride": 1,
+            "mantra": self.mantra_input.text(),
+            "template": self.current_expression_template,
+            "codes": [],
+            "saved_id": None,
+        }
+        self._tab_states.append(new_state)
+        idx = self.workspace_tab_bar.addTab(label)
+        self.workspace_tab_bar.setCurrentIndex(idx)
+        return idx
+
+    def _on_workspace_tab_changed(self, index: int) -> None:
+        self._ensure_tab_states()
+        if index < 0 or index >= len(self._tab_states) or index == self._active_tab_idx:
+            return
+        self._capture_active_tab_state()
+        self._active_tab_idx = index
+        self._restore_tab_state(self._tab_states[index])
+
+    def _close_workspace_tab(self, index: int) -> None:
+        self._ensure_tab_states()
+        if self.workspace_tab_bar.count() <= 1:
+            self.show_toast("Primary Workspace", "At least one workspace tab must stay open.", level="info", duration_ms=2200)
+            return
+        if index == self._active_tab_idx:
+            next_idx = 0 if index > 0 else 1
+            self._restore_tab_state(self._tab_states[next_idx])
+        self._tab_states.pop(index)
+        self.workspace_tab_bar.blockSignals(True)
+        self.workspace_tab_bar.removeTab(index)
+        new_cur = max(0, min(self.workspace_tab_bar.currentIndex(), len(self._tab_states) - 1))
+        self._active_tab_idx = new_cur
+        self.workspace_tab_bar.setCurrentIndex(new_cur)
+        self.workspace_tab_bar.blockSignals(False)
+
+    def _check_startup_checkpoint(self, ckpt: Optional[Dict[str, Any]]) -> None:
+        if not hasattr(self, "checkpoint_banner"):
+            return
+        self._pending_checkpoint = ckpt
+        if ckpt and ckpt.get("starting_code"):
+            self.checkpoint_lbl.setText(
+                f"Interrupted Autonomous Chain detected: Start <b>{ckpt['starting_code']}</b> · "
+                f"Cycles: {ckpt.get('cycles_completed', 0):,} · Last Saved: {ckpt.get('updated_at', '')}"
+            )
+            self.checkpoint_banner.setVisible(True)
+        else:
+            self.checkpoint_banner.setVisible(False)
+
+    def _resume_from_checkpoint(self) -> None:
+        ckpt = getattr(self, "_pending_checkpoint", None)
+        if not ckpt:
+            return
+        self.checkpoint_banner.setVisible(False)
+        self.start_input.setText(ckpt.get("starting_code", "A1JAVRIP"))
+        self.count_input.setValue(max(1, int(ckpt.get("count", 100))))
+        mode = ckpt.get("progression_mode") or "alpha_bijective"
+        idx_m = self.mode_combo.findData(mode) if hasattr(self, "mode_combo") else -1
+        if idx_m >= 0:
+            self.mode_combo.setCurrentIndex(idx_m)
+        if hasattr(self, "stride_spin"):
+            self.stride_spin.setValue(max(1, int(ckpt.get("stride", 1))))
+        if ckpt.get("mantra_text"):
+            self.mantra_input.setText(ckpt["mantra_text"])
+        self._update_preview()
+        self.start_auto()
+
+    def _dismiss_checkpoint(self) -> None:
+        self.checkpoint_banner.setVisible(False)
+        self._pending_checkpoint = None
+        self.db_manager.clear_auto_checkpoint()
+
+    def run_cpu_benchmark(self) -> None:
+        if self.bench_worker and self.bench_worker.isRunning():
+            return
+        self.run_bench_btn.setEnabled(False)
+        self.bench_result_lbl.setText(f"Benchmarking 1 core vs {self.cpu_cores} core(s)...")
+        self.bench_worker = BenchmarkWorker(self.cpu_cores, parent=self)
+        self.bench_worker.finished.connect(self._on_benchmark_finished)
+        self.bench_worker.error.connect(self._on_benchmark_error)
+        self.bench_worker.start()
+
+    def _on_benchmark_finished(self, res: Dict[str, Any]) -> None:
+        self.run_bench_btn.setEnabled(True)
+        s_rate = int(res.get("single_rate", 0))
+        m_rate = int(res.get("multi_rate", 0))
+        cores = int(res.get("cores", 1))
+        speedup = (m_rate / s_rate) if s_rate > 0 else 1.0
+        self.bench_result_lbl.setText(
+            f"1-Core: {s_rate:,}/s  ·  {cores}-Core: {m_rate:,}/s ({speedup:.2f}× speedup)"
+        )
+        self.show_toast("Benchmark Complete", self.bench_result_lbl.text(), level="success")
+
+    def _on_benchmark_error(self, err_msg: str) -> None:
+        self.run_bench_btn.setEnabled(True)
+        self.bench_result_lbl.setText(f"Benchmark failed: {err_msg}")
+
+    def audit_database_chain(self) -> None:
+        if self.audit_worker and self.audit_worker.isRunning():
+            return
+        self.audit_worker = ChainAuditWorker(self.db_manager, include_shards=True, parent=self)
+        self.audit_worker.finished.connect(self._on_main_audit_finished)
+        self.audit_worker.error.connect(
+            lambda err: QMessageBox.critical(self, "Chain Audit Failed", str(err))
+        )
+        self.audit_worker.start()
+
+    def _on_main_audit_finished(self, res: Dict[str, Any]) -> None:
+        total_b = res.get("total_batches", 0)
+        total_e = res.get("total_entries", 0)
+        if res.get("is_clean"):
+            self.show_toast(
+                "Chain Audit Clean",
+                f"Verified {total_b:,} batch(es) ({format_scale_label(total_e)} entries) — zero breaks.",
+                level="success",
+            )
+        else:
+            m_errs = len(res.get("math_errors", []))
+            breaks = len(res.get("chain_breaks", []))
+            QMessageBox.warning(
+                self,
+                "Chain Audit Anomalies",
+                f"Audited {total_b:,} batch(es):\n• Math mismatches: {m_errs}\n• Chain breaks: {breaks}",
+            )
 
     def _on_main_table_context_menu(self, pos) -> None:
         idx = self.table_view.indexAt(pos)
@@ -1502,7 +1923,12 @@ class MainWindow(QMainWindow):
         self.current_expression_template = valid
         self.db_manager.set_setting("expression_template", valid)
         model_tmpl = None if valid == DEFAULT_EXPRESSION_TEMPLATE else valid
-        self.table_model.set_template(model_tmpl)
+        self.table_model.set_format_context(
+            template=model_tmpl,
+            mantra=self.mantra_input.text().strip(),
+            stride=self.current_stride,
+            mode=self.current_progression_mode,
+        )
         self._update_preview()
 
     def _update_preview(self):
@@ -1512,14 +1938,20 @@ class MainWindow(QMainWindow):
             return
 
         try:
-            prefix, suffix = split_start_code(val)
+            prefix, suffix = split_code_for_mode(val, self.current_progression_mode)
             normalized_code = f"{prefix}{suffix}"
             tmpl = (
                 None
                 if self.current_expression_template == DEFAULT_EXPRESSION_TEMPLATE
                 else self.current_expression_template
             )
-            expr = format_expression(normalized_code, template=tmpl)
+            expr = format_expression(
+                normalized_code,
+                template=tmpl,
+                entry_index=1,
+                stride=self.current_stride,
+                mantra=self.mantra_input.text().strip(),
+            )
             self.preview_text.setText(expr)
         except Exception as exc:
             self.preview_text.setText(f"Invalid code pattern: {exc}")
@@ -1544,7 +1976,7 @@ class MainWindow(QMainWindow):
         count = self.count_input.value()
 
         try:
-            split_start_code(start_val)
+            split_code_for_mode(start_val, self.current_progression_mode)
         except ValueError as exc:
             QMessageBox.critical(self, "Invalid Starting Value", str(exc))
             self.start_input.setFocus()
@@ -1560,6 +1992,12 @@ class MainWindow(QMainWindow):
             return
 
         self._persist_count_input(count)
+        self.table_model.set_format_context(
+            template=None if self.current_expression_template == DEFAULT_EXPRESSION_TEMPLATE else self.current_expression_template,
+            mantra=self.mantra_input.text().strip(),
+            stride=self.current_stride,
+            mode=self.current_progression_mode,
+        )
 
         self.generate_btn.setEnabled(False)
         self.save_btn.setEnabled(False)
@@ -1571,7 +2009,14 @@ class MainWindow(QMainWindow):
         self.progress_bar.setValue(0)
         self._gen_started_at = time.perf_counter()
 
-        self.generation_worker = GenerationWorker(start_val, count, num_cores=self.cpu_cores, parent=self)
+        self.generation_worker = GenerationWorker(
+            start_val,
+            count,
+            num_cores=self.cpu_cores,
+            mode=self.current_progression_mode,
+            stride=self.current_stride,
+            parent=self,
+        )
         self.generation_worker.progress.connect(self._on_generation_progress)
         self.generation_worker.finished.connect(self._on_generation_finished)
         self.generation_worker.error.connect(self._on_generation_error)
@@ -1743,6 +2188,8 @@ class MainWindow(QMainWindow):
             last_sequence=last_sequence,
             entries_data=entries_generator,
             mantra_text=mantra_text,
+            progression_mode=self.current_progression_mode,
+            stride=self.current_stride,
             parent=self,
         )
         self.save_worker.progress.connect(self._on_save_progress)
@@ -1775,6 +2222,18 @@ class MainWindow(QMainWindow):
         if self.is_auto_running:
             self.auto_cycles_completed += 1
             self.perf_tile_auto.set_value(str(self.auto_cycles_completed))
+            try:
+                self.db_manager.save_auto_checkpoint(
+                    starting_code=self.table_model.get_last_sequence() or "",
+                    count=total_count,
+                    progression_mode=self.current_progression_mode,
+                    stride=self.current_stride,
+                    mantra_text=self.mantra_input.text().strip(),
+                    cycles_completed=self.auto_cycles_completed,
+                    total_generated=total_count * self.auto_cycles_completed,
+                )
+            except Exception:
+                pass
             if self.auto_max_cycles > 0 and self.auto_cycles_completed >= self.auto_max_cycles:
                 completed = self.auto_cycles_completed
                 self.stop_auto()
@@ -1920,6 +2379,10 @@ class MainWindow(QMainWindow):
 
     def stop_auto(self):
         self.is_auto_running = False
+        try:
+            self.db_manager.clear_auto_checkpoint()
+        except Exception:
+            pass
         self.auto_btn.setText("▶ Auto")
         self.auto_btn.setObjectName("")
         self.auto_btn.style().unpolish(self.auto_btn)
@@ -2039,7 +2502,7 @@ class MainWindow(QMainWindow):
                 self.shutdown_timer_btn.style().polish(self.shutdown_timer_btn)
                 self.shutdown_timer_btn.setIcon(render_svg_icon("power", color=p["text_primary"], size=15))
             if hasattr(self, "perf_shutdown_btn"):
-                self.perf_shutdown_btn.setText("Arm Timed Save & Shutdown")
+                self.perf_shutdown_btn.setText("Arm Timed Save && Shutdown")
                 self.perf_shutdown_btn.setObjectName("")
                 self.perf_shutdown_btn.style().unpolish(self.perf_shutdown_btn)
                 self.perf_shutdown_btn.style().polish(self.perf_shutdown_btn)
@@ -2231,6 +2694,10 @@ class MainWindow(QMainWindow):
         if self.hw_worker and self.hw_worker.isRunning():
             self.hw_worker.stop()
             self.hw_worker.wait(1200)
+        if self.bench_worker and self.bench_worker.isRunning():
+            self.bench_worker.wait(1000)
+        if self.audit_worker and self.audit_worker.isRunning():
+            self.audit_worker.wait(1000)
         if self.cloud_backup_worker and self.cloud_backup_worker.isRunning():
             self.cloud_backup_worker.wait(2000)
         if self.tray_icon is not None:
@@ -2259,6 +2726,7 @@ class MainWindow(QMainWindow):
                 self._apply_loaded_batch_to_ui(batch, codes, preserve_user_count=True)
             else:
                 self.header_bar.header_state_badge.setText("Ready")
+            self._check_startup_checkpoint(payload.get("checkpoint"))
         except Exception:
             self.header_bar.header_state_badge.setText("Ready")
 
@@ -2273,6 +2741,27 @@ class MainWindow(QMainWindow):
         preserve_user_count: bool = False,
     ) -> None:
         batch_id = int(batch["id"])
+        b_mode = batch.get("progression_mode") or "alpha_bijective"
+        b_stride = max(1, int(batch.get("stride") or 1))
+        self.current_progression_mode = b_mode
+        self.current_stride = b_stride
+        if hasattr(self, "mode_combo"):
+            idx_m = self.mode_combo.findData(b_mode)
+            if idx_m >= 0:
+                self.mode_combo.blockSignals(True)
+                self.mode_combo.setCurrentIndex(idx_m)
+                self.mode_combo.blockSignals(False)
+        if hasattr(self, "stride_spin"):
+            self.stride_spin.blockSignals(True)
+            self.stride_spin.setValue(b_stride)
+            self.stride_spin.blockSignals(False)
+
+        self.table_model.set_format_context(
+            template=None if self.current_expression_template == DEFAULT_EXPRESSION_TEMPLATE else self.current_expression_template,
+            mantra=batch.get("mantra_text") or self.mantra_input.text().strip(),
+            stride=b_stride,
+            mode=b_mode,
+        )
         self.table_model.set_codes(codes)
 
         self.start_input.blockSignals(True)
@@ -2717,6 +3206,9 @@ class MainWindow(QMainWindow):
         fmt: str,
         start_k: int = 1,
         end_k: Optional[int] = None,
+        compress_gzip: bool = False,
+        split_max_rows: int = 0,
+        write_sha256: bool = False,
     ) -> None:
         total_series = self.table_model.totalRowCount()
         if end_k is not None:
@@ -2749,6 +3241,9 @@ class MainWindow(QMainWindow):
             mantra=mantra,
             file_path=file_path,
             fmt=fmt,
+            compress_gzip=compress_gzip,
+            split_max_rows=split_max_rows,
+            write_sha256=write_sha256,
             parent=self,
         )
         self.export_worker.progress.connect(
@@ -2795,14 +3290,15 @@ class MainWindow(QMainWindow):
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         fmt = dlg.selected_format
+        gz_ext = ".gz" if dlg.compress_gzip else ""
         ext_map = {
-            "txt": ("Text Files (*.txt);;All Files (*.*)", "Export Range to TXT"),
-            "csv": ("CSV Files (*.csv);;All Files (*.*)", "Export Range to CSV"),
-            "jsonl": ("JSON Lines (*.jsonl);;All Files (*.*)", "Export Range to JSONL"),
+            "txt": ("Text Files (*.txt *.txt.gz);;All Files (*.*)", "Export Range to TXT"),
+            "csv": ("CSV Files (*.csv *.csv.gz);;All Files (*.*)", "Export Range to CSV"),
+            "jsonl": ("JSON Lines (*.jsonl *.jsonl.gz);;All Files (*.*)", "Export Range to JSONL"),
         }
         filter_str, title = ext_map.get(fmt, ("All Files (*.*)", "Export Range"))
         start_val = self.table_model.get_starting_code() or "series"
-        default_name = f"series_{start_val}_slice_{dlg.selected_start}_{dlg.selected_end}.{fmt}"
+        default_name = f"series_{start_val}_slice_{dlg.selected_start}_{dlg.selected_end}.{fmt}{gz_ext}"
         file_path, _ = QFileDialog.getSaveFileName(self, title, default_name, filter_str)
         if not file_path:
             return
@@ -2811,6 +3307,9 @@ class MainWindow(QMainWindow):
             fmt=fmt,
             start_k=dlg.selected_start,
             end_k=dlg.selected_end,
+            compress_gzip=dlg.compress_gzip,
+            split_max_rows=dlg.split_max_rows,
+            write_sha256=dlg.write_sha256,
         )
 
     def export_txt(self):

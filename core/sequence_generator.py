@@ -8,7 +8,7 @@ Preserves the entire prefix exactly. Numeric characters in the prefix are not in
 Supports rollover across multiple alphabetic positions.
 """
 
-from typing import Generator, List, Optional, Tuple
+from typing import Any, Dict, Generator, List, Optional, Tuple
 import re
 import sys
 
@@ -17,6 +17,14 @@ if hasattr(sys, "set_int_max_str_digits") and sys.get_int_max_str_digits() < 20_
 
 # Unlimited capacity (arbitrary-precision Python integers; None denotes no upper cap).
 MAX_ENTRIES_LIMIT: Optional[int] = None
+
+PROGRESSION_MODES: Tuple[Tuple[str, str], ...] = (
+    ("alpha_bijective", "Trailing Letters (Bijective A-Z)"),
+    ("numeric_padded", "Trailing Numbers (Zero-Padded 0-9)"),
+    ("alphanum_base36", "Alphanumeric Hybrid (Base-36 0-9A-Z)"),
+)
+_VALID_MODES = {m[0] for m in PROGRESSION_MODES}
+_BASE36_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 # Precomputed 2-letter bijective base-26 table ('AA'..'ZZ') to halve BigInt divmod loops.
 _PAIR_TABLE: Tuple[str, ...] = tuple(
@@ -154,16 +162,25 @@ def parse_large_count(raw: str) -> int:
 class VirtualCodesSequence:
     """
     Unlimited-scale virtual sequence supporting Billions, Trillions, Quadrillions,
-    and arbitrary-precision integers. Provides O(1) random access, negative indexing,
-    slices, and fast in-place odometer iteration with ~1 KB RAM overhead.
+    and arbitrary-precision integers across multiple progression modes and strides.
+    Provides O(1) random access, negative indexing, slices, and ~1 KB RAM overhead.
     """
 
-    def __init__(self, start_value: str, count: int):
+    def __init__(
+        self,
+        start_value: str,
+        count: int,
+        mode: str = "alpha_bijective",
+        stride: int = 1,
+    ):
+        self.mode = validate_progression_mode(mode)
+        self.stride = max(1, int(stride))
         self.start_value = start_value
         self.count = int(count)
-        self.prefix, suffix = split_start_code(start_value)
+        self.prefix, suffix = split_code_for_mode(start_value, self.mode)
         self.suffix = suffix
-        self.start_num = letters_to_number(suffix)
+        self.suffix_width = len(suffix)
+        self.start_num = _decode_suffix(suffix, self.mode)
         self._len = self.count + 1
 
     def total_entries(self) -> int:
@@ -188,7 +205,8 @@ class VirtualCodesSequence:
             raise IndexError(f"Index {idx} out of range (0..{self._len - 1})")
         if idx == 0:
             return self.start_value
-        return f"{self.prefix}{number_to_letters(self.start_num + idx)}"
+        encoded = _encode_suffix(self.start_num + idx * self.stride, self.mode, self.suffix_width)
+        return f"{self.prefix}{encoded}"
 
     def __getitem__(self, idx):
         if isinstance(idx, slice):
@@ -198,11 +216,21 @@ class VirtualCodesSequence:
 
     def __iter__(self):
         yield self.start_value
-        buf = bytearray(self.suffix, "ascii")
+        if self.mode == "alpha_bijective" and self.stride == 1:
+            buf = bytearray(self.suffix, "ascii")
+            prefix = self.prefix
+            for _ in range(self.count):
+                _odometer_next(buf)
+                yield f"{prefix}{buf.decode('ascii')}"
+            return
         prefix = self.prefix
+        mode = self.mode
+        width = self.suffix_width
+        stride = self.stride
+        cur = self.start_num
         for _ in range(self.count):
-            _odometer_next(buf)
-            yield f"{prefix}{buf.decode('ascii')}"
+            cur += stride
+            yield f"{prefix}{_encode_suffix(cur, mode, width)}"
 
     def __eq__(self, other):
         if isinstance(other, VirtualCodesSequence):
@@ -310,7 +338,76 @@ def _odometer_next(buf: bytearray) -> None:
     buf.insert(0, 65)
 
 
-def generate_sequence_codes(start_value: str, count: int):
+def validate_progression_mode(mode: Optional[str]) -> str:
+    cleaned = (mode or "alpha_bijective").strip().lower()
+    if cleaned not in _VALID_MODES:
+        raise ValueError(f"Unsupported progression mode: '{mode}'")
+    return cleaned
+
+
+def _int_to_base36(number: int) -> str:
+    if number < 0:
+        raise ValueError("Base-36 value cannot be negative.")
+    if number == 0:
+        return "0"
+    digits = []
+    alphabet = _BASE36_ALPHABET
+    cur = number
+    while cur > 0:
+        cur, rem = divmod(cur, 36)
+        digits.append(alphabet[rem])
+    return "".join(reversed(digits))
+
+
+def _decode_suffix(suffix: str, mode: str) -> int:
+    if mode == "alpha_bijective":
+        return letters_to_number(suffix)
+    if mode == "numeric_padded":
+        return int(suffix)
+    if mode == "alphanum_base36":
+        return int(suffix.upper(), 36)
+    raise ValueError(f"Unsupported progression mode: '{mode}'")
+
+
+def _encode_suffix(number: int, mode: str, min_width: int = 1) -> str:
+    if mode == "alpha_bijective":
+        return number_to_letters(number)
+    if mode == "numeric_padded":
+        return str(number).rjust(min_width, "0")
+    if mode == "alphanum_base36":
+        return _int_to_base36(number).rjust(min_width, "0")
+    raise ValueError(f"Unsupported progression mode: '{mode}'")
+
+
+def split_code_for_mode(start_value: str, mode: str = "alpha_bijective") -> Tuple[str, str]:
+    """Split a starting code into (prefix, suffix) according to the active progression mode."""
+    mode = validate_progression_mode(mode)
+    if mode == "alpha_bijective":
+        return split_start_code(start_value)
+    if not start_value or not start_value.strip():
+        raise ValueError("Starting value cannot be empty.")
+    cleaned = start_value.strip()
+    if mode == "numeric_padded":
+        match = re.search(r"([0-9]+)$", cleaned)
+        if not match:
+            raise ValueError(
+                "Numeric progression mode requires a trailing digit sequence (e.g., SER0001)."
+            )
+        return cleaned[: match.start(1)], match.group(1)
+    match = re.search(r"([0-9A-Za-z]+)$", cleaned)
+    if not match:
+        raise ValueError(
+            "Base-36 progression mode requires trailing alphanumeric characters (e.g., A1Z9)."
+        )
+    return cleaned[: match.start(1)], match.group(1).upper()
+
+
+def generate_sequence_codes(
+    start_value: str,
+    count: int,
+    mode: str = "alpha_bijective",
+    stride: int = 1,
+):
     """
     Generate the starting code and the next `count` sequence codes.
     Total elements returned: count + 1.
@@ -318,21 +415,31 @@ def generate_sequence_codes(start_value: str, count: int):
     a VirtualCodesSequence with O(1) memory footprint and microsecond lookups.
     """
     count = int(count)
+    stride = max(1, int(stride))
+    mode = validate_progression_mode(mode)
     if count < 1:
         raise ValueError("Number of entries must be at least 1.")
 
     if count > 250_000:
-        return VirtualCodesSequence(start_value, count)
+        return VirtualCodesSequence(start_value, count, mode=mode, stride=stride)
 
-    prefix, suffix = split_start_code(start_value)
-    buf = bytearray(suffix, "ascii")
+    prefix, suffix = split_code_for_mode(start_value, mode)
+    if mode == "alpha_bijective" and stride == 1:
+        buf = bytearray(suffix, "ascii")
+        codes = [f"{prefix}{suffix}"]
+        append = codes.append
+        for _ in range(count):
+            _odometer_next(buf)
+            append(f"{prefix}{buf.decode('ascii')}")
+        return codes
 
+    width = len(suffix)
+    cur = _decode_suffix(suffix, mode)
     codes = [f"{prefix}{suffix}"]
     append = codes.append
     for _ in range(count):
-        _odometer_next(buf)
-        append(f"{prefix}{buf.decode('ascii')}")
-
+        cur += stride
+        append(f"{prefix}{_encode_suffix(cur, mode, width)}")
     return codes
 
 
@@ -387,6 +494,9 @@ def lookup_code_at_offset(
     start_value: str,
     entry_index: int,
     template: Optional[str] = None,
+    mode: str = "alpha_bijective",
+    stride: int = 1,
+    mantra: str = "",
 ) -> Tuple[str, str, str]:
     """
     Compute (sequence_code, source_code, formatted_expression) at any arbitrary-precision
@@ -395,13 +505,61 @@ def lookup_code_at_offset(
     from core.expression_formatter import format_expression
 
     idx = int(entry_index)
+    step = max(1, int(stride))
+    mode = validate_progression_mode(mode)
     if idx < 1:
         raise ValueError("Entry index must be at least 1.")
-    prefix, suffix = split_start_code(start_value)
-    start_num = letters_to_number(suffix)
-    source_code = f"{prefix}{number_to_letters(start_num + idx - 1)}"
-    seq_code = f"{prefix}{number_to_letters(start_num + idx)}"
-    expr = format_expression(source_code, template=template)
+    prefix, suffix = split_code_for_mode(start_value, mode)
+    width = len(suffix)
+    start_num = _decode_suffix(suffix, mode)
+    source_code = (
+        start_value.strip()
+        if idx == 1
+        else f"{prefix}{_encode_suffix(start_num + (idx - 1) * step, mode, width)}"
+    )
+    seq_code = f"{prefix}{_encode_suffix(start_num + idx * step, mode, width)}"
+    expr = format_expression(
+        source_code,
+        template=template,
+        entry_index=idx,
+        stride=step,
+        mantra=mantra,
+    )
     return seq_code, source_code, expr
+
+
+def compute_code_distance(
+    start_value: str,
+    target_value: str,
+    mode: str = "alpha_bijective",
+    stride: int = 1,
+) -> Dict[str, Any]:
+    """
+    O(L) reverse rank / distance solver between any `start_value` and `target_value`.
+    Returns exact raw step delta, aligned 1-based entry_index, and stride alignment flag.
+    """
+    mode = validate_progression_mode(mode)
+    step = max(1, int(stride))
+    s_prefix, s_suffix = split_code_for_mode(start_value, mode)
+    t_prefix, t_suffix = split_code_for_mode(target_value, mode)
+    if s_prefix != t_prefix:
+        raise ValueError(
+            f"Prefix mismatch: '{s_prefix}' (start) vs '{t_prefix}' (target)."
+        )
+    s_num = _decode_suffix(s_suffix, mode)
+    t_num = _decode_suffix(t_suffix, mode)
+    raw_delta = t_num - s_num
+    if raw_delta < 0:
+        raise ValueError("Target code precedes the starting code.")
+    entry_index, rem = divmod(raw_delta, step)
+    return {
+        "prefix": s_prefix,
+        "mode": mode,
+        "stride": step,
+        "raw_delta": raw_delta,
+        "entry_index": entry_index,
+        "exact_on_stride": (rem == 0),
+        "remainder": rem,
+    }
 
 

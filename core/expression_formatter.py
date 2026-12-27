@@ -16,6 +16,8 @@ EXPRESSION_PRESETS: List[Tuple[str, str]] = [
     ("Knuth Arrow Compact", "{CODE} ↑({CODE}) {CODE}"),
     ("Power Tower Notation", "{CODE}^{CODE} ({CODE} steps)"),
     ("Indexed Sequence Token", "[{CODE}] -> seq({CODE})"),
+    ("Indexed Knuth Formula", "[#{INDEX}] {CODE} number [knuth arrow {CODE} times] {CODE} number"),
+    ("Stride & Mantra Annotated", "[+{STEP} | {MANTRA}] {CODE} -> {CODE}"),
 ]
 
 
@@ -32,10 +34,16 @@ def validate_expression_template(template: str) -> str:
     return cleaned
 
 
-def format_expression(code: str, template: Optional[str] = None) -> str:
+def format_expression(
+    code: str,
+    template: Optional[str] = None,
+    entry_index: Optional[int] = None,
+    stride: int = 1,
+    mantra: str = "",
+) -> str:
     """
     Format a sequence code using the default Knuth-arrow pattern or a custom
-    `{CODE}` template.
+    template supporting `{CODE}`, `{INDEX}`, `{STEP}`, and `{MANTRA}` tokens.
 
     Example:
         >>> format_expression("A1JAVRIP")
@@ -44,12 +52,33 @@ def format_expression(code: str, template: Optional[str] = None) -> str:
     cleaned_code = str(code).strip()
     if not template:
         return f"{cleaned_code} number [knuth arrow {cleaned_code} times] {cleaned_code} number"
-    return str(template).replace("{CODE}", cleaned_code)
+    out = str(template).replace("{CODE}", cleaned_code)
+    if "{INDEX}" in out:
+        idx_str = f"{int(entry_index):,}" if entry_index is not None else "1"
+        out = out.replace("{INDEX}", idx_str)
+    if "{STEP}" in out:
+        out = out.replace("{STEP}", str(max(1, int(stride))))
+    if "{MANTRA}" in out:
+        out = out.replace("{MANTRA}", str(mantra or "").strip() or "—")
+    return out
 
 
-def verify_expression(code: str, expression: str, template: Optional[str] = None) -> bool:
+def verify_expression(
+    code: str,
+    expression: str,
+    template: Optional[str] = None,
+    entry_index: Optional[int] = None,
+    stride: int = 1,
+    mantra: str = "",
+) -> bool:
     """
     Verify whether an expression matches the expected pattern for a given code.
     """
-    expected = format_expression(code, template=template)
+    expected = format_expression(
+        code,
+        template=template,
+        entry_index=entry_index,
+        stride=stride,
+        mantra=mantra,
+    )
     return expression == expected

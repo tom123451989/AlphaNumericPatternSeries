@@ -41,7 +41,7 @@ from ui.db_chunks_dialog import DbChunksDialog, _fmt_size
 from ui.fluent_widgets import StatusBadge
 from ui.import_dialog import ImportDatabaseDialog
 from ui.styles import apply_windows_titlebar_theme, detect_active_theme_mode
-from ui.workers import BatchExportWorker
+from ui.workers import BatchExportWorker, ChainAuditWorker
 
 
 class DatabaseWindow(QDialog):
@@ -63,6 +63,8 @@ class DatabaseWindow(QDialog):
         self.total_pages: int = 1
         self.export_worker: Optional[BatchExportWorker] = None
         self.export_progress: Optional[QProgressDialog] = None
+        self.audit_worker: Optional[ChainAuditWorker] = None
+        self.audit_progress: Optional[QProgressDialog] = None
 
         self._filter_timer = QTimer(self)
         self._filter_timer.setSingleShot(True)
@@ -107,6 +109,11 @@ class DatabaseWindow(QDialog):
         self.split_btn.setToolTip("Split large database into smaller chunk files and configure Auto-Split")
         self.split_btn.clicked.connect(self._open_chunks_dialog)
         header_layout.addWidget(self.split_btn)
+
+        self.audit_btn = QPushButton("Audit Chain...")
+        self.audit_btn.setToolTip("Verify sequence math parity and consecutive batch linkage across DB & chunks")
+        self.audit_btn.clicked.connect(self._audit_chain_continuity)
+        header_layout.addWidget(self.audit_btn)
 
         self.compact_btn = QPushButton("Compact Database (VACUUM)")
         self.compact_btn.setToolTip("Reclaim disk space and optimize database using SQLite VACUUM")
@@ -352,6 +359,64 @@ class DatabaseWindow(QDialog):
         if dlg.exec() == QDialog.DialogCode.Accepted or dlg.split_performed:
             self._current_shard_id = None
             self.refresh_batches(reload_shards=True)
+
+    def _audit_chain_continuity(self):
+        if self.audit_worker and self.audit_worker.isRunning():
+            return
+        self.audit_progress = QProgressDialog("Auditing chain continuity...", "Close", 0, 100, self)
+        self.audit_progress.setWindowTitle("Chain Continuity Audit")
+        self.audit_progress.setWindowModality(Qt.WindowModality.WindowModal)
+        self.audit_progress.show()
+
+        self.audit_worker = ChainAuditWorker(self.root_db_manager, include_shards=True, parent=self)
+        self.audit_worker.progress.connect(self._on_audit_progress)
+        self.audit_worker.finished.connect(self._on_audit_finished)
+        self.audit_worker.error.connect(self._on_audit_error)
+        self.audit_worker.start()
+
+    def _on_audit_progress(self, cur: int, total: int, msg: str):
+        if self.audit_progress:
+            pct = min(100, int((cur * 100) // max(1, total)))
+            self.audit_progress.setValue(pct)
+            self.audit_progress.setLabelText(msg)
+
+    def _on_audit_finished(self, res: Dict[str, Any]):
+        if self.audit_progress:
+            self.audit_progress.close()
+            self.audit_progress = None
+        total_b = res.get("total_batches", 0)
+        total_e = res.get("total_entries", 0)
+        m_errs = res.get("math_errors", [])
+        breaks = res.get("chain_breaks", [])
+        if res.get("is_clean"):
+            QMessageBox.information(
+                self,
+                "Chain Audit Passed",
+                f"Audited {total_b:,} batch(es) ({format_scale_label(total_e)} entries).\n\n"
+                "All first/last sequence formulas and consecutive batch links verified clean with zero gaps.",
+            )
+        else:
+            details = []
+            if m_errs:
+                details.append(f"• Math mismatches: {len(m_errs)} (first at Batch #{m_errs[0].get('batch_id')})")
+            if breaks:
+                b0 = breaks[0]
+                details.append(
+                    f"• Chain breaks: {len(breaks)} (Batch #{b0['prev_batch_id']} ended '{b0['prev_last_sequence']}' != "
+                    f"Batch #{b0['next_batch_id']} start '{b0['next_starting_code']}')"
+                )
+            QMessageBox.warning(
+                self,
+                "Chain Audit Found Anomalies",
+                f"Audited {total_b:,} batch(es) ({format_scale_label(total_e)} entries):\n\n"
+                + "\n".join(details),
+            )
+
+    def _on_audit_error(self, err_msg: str):
+        if self.audit_progress:
+            self.audit_progress.close()
+            self.audit_progress = None
+        QMessageBox.critical(self, "Audit Failed", f"Could not complete chain audit:\n{err_msg}")
 
     def _open_cloud_sync(self):
         dlg = CloudSyncDialog(self.root_db_manager, parent=self)

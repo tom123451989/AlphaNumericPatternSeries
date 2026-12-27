@@ -14,6 +14,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 from PySide6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
     QFrame,
@@ -25,6 +26,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QPushButton,
     QSizePolicy,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -1037,6 +1039,9 @@ class RangeExportDialog(QDialog):
         self.selected_start: int = 1
         self.selected_end: int = min(self.total_entries, 100_000)
         self.selected_format: str = formats[0]
+        self.compress_gzip: bool = False
+        self.split_max_rows: int = 0
+        self.write_sha256: bool = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(18, 18, 18, 18)
@@ -1104,8 +1109,28 @@ class RangeExportDialog(QDialog):
         for f_code in formats:
             self.fmt_combo.addItem(f_code.upper(), f_code)
         fmt_row.addWidget(self.fmt_combo)
+        self.compress_chk = QCheckBox("Compress (.gz)")
+        self.compress_chk.setToolTip("Stream output directly into a compressed .gz file")
+        fmt_row.addWidget(self.compress_chk)
+        self.sha256_chk = QCheckBox("Write .sha256")
+        self.sha256_chk.setToolTip("Write a SHA-256 integrity manifest alongside exported files")
+        fmt_row.addWidget(self.sha256_chk)
         fmt_row.addStretch()
         layout.addLayout(fmt_row)
+
+        split_row = QHBoxLayout()
+        split_row.setSpacing(8)
+        split_lbl = QLabel("Split Max Rows / Part (0 = single):")
+        split_lbl.setObjectName("HeaderSubtitle")
+        split_row.addWidget(split_lbl)
+        self.split_spin = QSpinBox()
+        self.split_spin.setRange(0, 50_000_000)
+        self.split_spin.setSingleStep(10_000)
+        self.split_spin.setValue(0)
+        self.split_spin.setFixedWidth(120)
+        split_row.addWidget(self.split_spin)
+        split_row.addStretch()
+        layout.addLayout(split_row)
 
         self.summary_lbl = QLabel("")
         self.summary_lbl.setObjectName("HeaderSubtitle")
@@ -1148,6 +1173,9 @@ class RangeExportDialog(QDialog):
         self.selected_start = k1
         self.selected_end = k2
         self.selected_format = str(self.fmt_combo.currentData() or "txt")
+        self.compress_gzip = bool(self.compress_chk.isChecked())
+        self.split_max_rows = int(self.split_spin.value())
+        self.write_sha256 = bool(self.sha256_chk.isChecked())
         self.accept()
 
 
@@ -1161,12 +1189,18 @@ class OffsetCalculatorDialog(QDialog):
         self,
         start_value: str,
         template: Optional[str] = None,
+        mode: str = "alpha_bijective",
+        stride: int = 1,
+        mantra: str = "",
         parent: Optional[QWidget] = None,
     ):
         super().__init__(parent)
         self.setWindowTitle("O(1) Offset & Entry #N Calculator")
         self.setMinimumWidth(540)
         self._template = template
+        self._mode = mode or "alpha_bijective"
+        self._stride = max(1, int(stride or 1))
+        self._mantra = mantra or ""
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(18, 18, 18, 18)
@@ -1244,7 +1278,12 @@ class OffsetCalculatorDialog(QDialog):
         try:
             idx = self.index_spin.value()
             seq, src, expr = lookup_code_at_offset(
-                self.start_edit.text().strip(), idx, template=self._template
+                self.start_edit.text().strip(),
+                idx,
+                template=self._template,
+                mode=self._mode,
+                stride=self._stride,
+                mantra=self._mantra,
             )
             self._last_seq = seq
             self._last_expr = expr
@@ -1267,3 +1306,299 @@ class OffsetCalculatorDialog(QDialog):
 
         if self._last_expr:
             QGuiApplication.clipboard().setText(self._last_expr)
+
+
+class ReverseLookupDialog(QDialog):
+    """
+    Instant O(L) Reverse Rank & Distance Solver between any Starting Code and Target Code
+    across bijective base-26, padded numeric, and base-36 modes.
+    """
+
+    def __init__(
+        self,
+        start_value: str,
+        mode: str = "alpha_bijective",
+        stride: int = 1,
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        from core.sequence_generator import PROGRESSION_MODES
+
+        self.setWindowTitle("Reverse Distance / Code Rank Solver (Find Δ)")
+        self.setMinimumWidth(560)
+        self._last_distance_str = ""
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 18, 18, 18)
+        layout.setSpacing(12)
+
+        inputs_row = QHBoxLayout()
+        inputs_row.setSpacing(10)
+
+        s_col = QVBoxLayout()
+        s_lbl = QLabel("Starting Code")
+        s_lbl.setObjectName("SectionHeader")
+        self.start_edit = QLineEdit(start_value or "A1JAVRIP")
+        self.start_edit.setObjectName("CodeInput")
+        s_col.addWidget(s_lbl)
+        s_col.addWidget(self.start_edit)
+        inputs_row.addLayout(s_col, stretch=1)
+
+        t_col = QVBoxLayout()
+        t_lbl = QLabel("Target Code")
+        t_lbl.setObjectName("SectionHeader")
+        self.target_edit = QLineEdit(start_value or "A1JAVRIP")
+        self.target_edit.setObjectName("CodeInput")
+        t_col.addWidget(t_lbl)
+        t_col.addWidget(self.target_edit)
+        inputs_row.addLayout(t_col, stretch=1)
+        layout.addLayout(inputs_row)
+
+        opts_row = QHBoxLayout()
+        opts_row.setSpacing(10)
+        m_lbl = QLabel("Mode:")
+        m_lbl.setObjectName("SectionHeader")
+        opts_row.addWidget(m_lbl)
+        self.mode_combo = QComboBox()
+        for m_key, m_label in PROGRESSION_MODES:
+            self.mode_combo.addItem(m_label, m_key)
+        idx_m = self.mode_combo.findData(mode or "alpha_bijective")
+        if idx_m >= 0:
+            self.mode_combo.setCurrentIndex(idx_m)
+        opts_row.addWidget(self.mode_combo, stretch=1)
+
+        st_lbl = QLabel("Stride:")
+        st_lbl.setObjectName("SectionHeader")
+        opts_row.addWidget(st_lbl)
+        self.stride_spin = QSpinBox()
+        self.stride_spin.setRange(1, 1_000_000)
+        self.stride_spin.setValue(max(1, int(stride or 1)))
+        self.stride_spin.setFixedWidth(96)
+        opts_row.addWidget(self.stride_spin)
+        layout.addLayout(opts_row)
+
+        out_card = QFrame()
+        out_card.setObjectName("PreviewCard")
+        out_layout = QVBoxLayout(out_card)
+        out_layout.setContentsMargins(14, 12, 14, 12)
+        out_layout.setSpacing(6)
+        self.delta_lbl = QLabel("")
+        self.delta_lbl.setObjectName("PreviewLabel")
+        self.delta_lbl.setWordWrap(True)
+        self.delta_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        out_layout.addWidget(self.delta_lbl)
+        self.detail_lbl = QLabel("")
+        self.detail_lbl.setObjectName("HeaderSubtitle")
+        self.detail_lbl.setWordWrap(True)
+        out_layout.addWidget(self.detail_lbl)
+        layout.addWidget(out_card)
+
+        self.start_edit.textChanged.connect(lambda _t: self.recompute())
+        self.target_edit.textChanged.connect(lambda _t: self.recompute())
+        self.mode_combo.currentIndexChanged.connect(lambda _i: self.recompute())
+        self.stride_spin.valueChanged.connect(lambda _v: self.recompute())
+        self.recompute()
+
+        btn_row = QHBoxLayout()
+        copy_btn = QPushButton("Copy Entry Distance")
+        copy_btn.clicked.connect(self._copy_distance)
+        btn_row.addWidget(copy_btn)
+        btn_row.addStretch()
+        close_btn = QPushButton("Close")
+        close_btn.setObjectName("PrimaryButton")
+        close_btn.clicked.connect(self.accept)
+        btn_row.addWidget(close_btn)
+        layout.addLayout(btn_row)
+
+    def recompute(self) -> None:
+        from core.sequence_generator import compute_code_distance, format_scale_label
+
+        try:
+            res = compute_code_distance(
+                self.start_edit.text().strip(),
+                self.target_edit.text().strip(),
+                mode=str(self.mode_combo.currentData() or "alpha_bijective"),
+                stride=self.stride_spin.value(),
+            )
+            entry_idx = res["entry_index"]
+            raw_delta = res["raw_delta"]
+            self._last_distance_str = str(entry_idx)
+            aligned = "Exact stride match" if res["exact_on_stride"] else f"Remainder +{res['remainder']} steps"
+            self.delta_lbl.setText(f"Exact Offset: Entry #{format_scale_label(entry_idx)} ({entry_idx:,})")
+            self.detail_lbl.setText(
+                f"Raw steps: {raw_delta:,}  |  Prefix: '{res['prefix']}'  |  {aligned}"
+            )
+        except Exception as exc:
+            self._last_distance_str = ""
+            self.delta_lbl.setText(f"Cannot resolve distance: {exc}")
+            self.detail_lbl.setText("")
+
+    def _copy_distance(self) -> None:
+        from PySide6.QtGui import QGuiApplication
+
+        if self._last_distance_str:
+            QGuiApplication.clipboard().setText(self._last_distance_str)
+
+
+class TelemetryHistoryChart(QWidget):
+    """
+    Lightweight dual-series CPU% & RAM% rolling area chart for the Compute Hub.
+    """
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._cpu_samples: List[int] = []
+        self._ram_samples: List[int] = []
+        self._palette = get_palette("dark", DEFAULT_ACCENT)
+        self.setMinimumHeight(88)
+        self.setMaximumHeight(112)
+
+    def apply_theme(self, theme_mode: str, accent_key: str = DEFAULT_ACCENT) -> None:
+        self._palette = get_palette(theme_mode, accent_key)
+        self.update()
+
+    def push_sample(self, cpu_pct: Optional[int], ram_pct: Optional[int]) -> None:
+        self._cpu_samples.append(max(0, min(100, int(cpu_pct or 0))))
+        self._ram_samples.append(max(0, min(100, int(ram_pct or 0))))
+        if len(self._cpu_samples) > 48:
+            self._cpu_samples = self._cpu_samples[-48:]
+            self._ram_samples = self._ram_samples[-48:]
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w = self.width()
+        h = self.height()
+
+        bg = QColor(self._palette["bg_surface_elevated"])
+        border = QColor(self._palette["border_subtle"])
+        painter.setBrush(bg)
+        painter.setPen(QPen(border, 1))
+        painter.drawRoundedRect(1, 1, max(10, w - 2), max(10, h - 2), 8, 8)
+
+        painter.setPen(QColor(self._palette["text_secondary"]))
+        latest_c = f"{self._cpu_samples[-1]}%" if self._cpu_samples else "--%"
+        latest_r = f"{self._ram_samples[-1]}%" if self._ram_samples else "--%"
+        painter.drawText(12, 20, f"Live System Load History (CPU {latest_c} · RAM {latest_r})")
+
+        pad_x, top_y, bot_y = 12, 30, h - 10
+        chart_w = max(10, w - pad_x * 2)
+        chart_h = max(10, bot_y - top_y)
+
+        for series, col_hex in ((self._ram_samples, self._palette["status_success"]), (self._cpu_samples, self._palette["accent_primary"])):
+            if len(series) < 2:
+                continue
+            path = QPainterPath()
+            n = len(series)
+            for idx, val in enumerate(series):
+                x = pad_x + (idx / (n - 1)) * chart_w
+                y = bot_y - (val / 100.0) * chart_h
+                if idx == 0:
+                    path.moveTo(x, y)
+                else:
+                    path.lineTo(x, y)
+            painter.setPen(QPen(QColor(col_hex), 2))
+            painter.drawPath(path)
+
+
+class CustomTemplatesDialog(QDialog):
+    """
+    Dialog to save, apply, and manage reusable named custom expression templates
+    supporting {CODE}, {INDEX}, {STEP}, and {MANTRA} placeholders.
+    """
+
+    def __init__(
+        self,
+        db_manager,
+        current_template: str,
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self.db_manager = db_manager
+        self.selected_template: Optional[str] = None
+        self.setWindowTitle("Custom Expression Template Library")
+        self.setMinimumWidth(560)
+        self.setMinimumHeight(400)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 18, 18, 18)
+        layout.setSpacing(10)
+
+        hint = QLabel("Tokens: <code>{CODE}</code> (required), <code>{INDEX}</code>, <code>{STEP}</code>, <code>{MANTRA}</code>")
+        hint.setObjectName("HeaderSubtitle")
+        layout.addWidget(hint)
+
+        save_row = QHBoxLayout()
+        save_row.setSpacing(8)
+        self.name_edit = QLineEdit()
+        self.name_edit.setPlaceholderText("Template Name (e.g. Archive Tag Formula)")
+        save_row.addWidget(self.name_edit, stretch=1)
+
+        self.tmpl_edit = QLineEdit(current_template or "")
+        self.tmpl_edit.setObjectName("CodeInput")
+        self.tmpl_edit.setPlaceholderText("Formula with {CODE}...")
+        save_row.addWidget(self.tmpl_edit, stretch=2)
+
+        save_btn = QPushButton("Save Template")
+        save_btn.setObjectName("SuccessButton")
+        save_btn.clicked.connect(self._save_item)
+        save_row.addWidget(save_btn)
+        layout.addLayout(save_row)
+
+        self.list_widget = QListWidget()
+        self.list_widget.itemDoubleClicked.connect(lambda _it: self._apply_selected())
+        layout.addWidget(self.list_widget, stretch=1)
+
+        btn_row = QHBoxLayout()
+        del_btn = QPushButton("Delete Selected")
+        del_btn.setObjectName("DangerButton")
+        del_btn.clicked.connect(self._delete_selected)
+        btn_row.addWidget(del_btn)
+        btn_row.addStretch()
+        apply_btn = QPushButton("Apply Selected")
+        apply_btn.setObjectName("PrimaryButton")
+        apply_btn.clicked.connect(self._apply_selected)
+        btn_row.addWidget(apply_btn)
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(self.reject)
+        btn_row.addWidget(close_btn)
+        layout.addLayout(btn_row)
+
+        self._reload_list()
+
+    def _reload_list(self) -> None:
+        self.list_widget.clear()
+        for row in self.db_manager.get_custom_templates():
+            it = QListWidgetItem(f"{row['name']}   —   {row['template']}")
+            it.setData(Qt.ItemDataRole.UserRole, row)
+            self.list_widget.addItem(it)
+
+    def _save_item(self) -> None:
+        from PySide6.QtWidgets import QMessageBox
+
+        try:
+            self.db_manager.save_custom_template(self.name_edit.text(), self.tmpl_edit.text())
+            self.name_edit.clear()
+            self._reload_list()
+        except Exception as exc:
+            QMessageBox.warning(self, "Invalid Template", str(exc))
+
+    def _delete_selected(self) -> None:
+        cur = self.list_widget.currentItem()
+        if not cur:
+            return
+        row = cur.data(Qt.ItemDataRole.UserRole) or {}
+        if row.get("name"):
+            self.db_manager.delete_custom_template(row["name"])
+            self._reload_list()
+
+    def _apply_selected(self) -> None:
+        cur = self.list_widget.currentItem()
+        if not cur:
+            return
+        row = cur.data(Qt.ItemDataRole.UserRole) or {}
+        if row.get("template"):
+            self.selected_template = row["template"]
+            self.accept()

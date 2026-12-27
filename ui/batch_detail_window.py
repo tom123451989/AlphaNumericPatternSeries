@@ -252,6 +252,9 @@ class BatchDetailWindow(QDialog):
             total_entries=self.total_entries,
             page_offset=offset,
             page_size=self.PAGE_SIZE,
+            mode=self.batch.get("progression_mode") or "alpha_bijective",
+            stride=int(self.batch.get("stride") or 1),
+            mantra=self.batch.get("mantra_text") or "",
         )
         start_num = offset + 1 if self.total_entries > 0 else 0
         end_num = min(self.total_entries, offset + self.PAGE_SIZE)

@@ -2,10 +2,23 @@
 ; Inno Setup 7 Configuration Script (Includes Components, Source Code, & Dependency Auto-Installer)
 
 #define MyAppName "AlphaNumeric Pattern Series Generator"
-#define MyAppVersion "4.0.0"
+#define MyAppVersion "5.0.0"
 #define MyAppPublisher "Chotu TPP"
 #define MyAppExeName "AlphaNumericPatternSeries.exe"
 #define MyAppId "{{D377A37-9421-4DB3-A500-481E8CA10B1A}"
+
+#ifndef TargetArch
+  #define TargetArch "x64"
+#endif
+#if TargetArch == "arm64"
+  #define ArchAllowed "arm64"
+  #define ArchMode "arm64"
+  #define ArchSuffix "_ARM64"
+#else
+  #define ArchAllowed "x64compatible"
+  #define ArchMode "x64compatible"
+  #define ArchSuffix ""
+#endif
 
 [Setup]
 AppId={#MyAppId}
@@ -16,8 +29,10 @@ AppPublisherURL=https://github.com/tom123451989/AlphaNumericPatternSeries
 DefaultDirName={localappdata}\Programs\AlphaNumericPatternSeries
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
+ArchitecturesAllowed={#ArchAllowed}
+ArchitecturesInstallIn64BitMode={#ArchMode}
 OutputDir=dist
-OutputBaseFilename=AlphaNumericPatternSeries_Setup
+OutputBaseFilename=AlphaNumericPatternSeries_Setup{#ArchSuffix}
 SetupIconFile=assets\app_icon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName},0
 Compression=lzma2/ultra64
@@ -42,7 +57,7 @@ Name: "custom"; Description: "Custom Installation"; Flags: iscustom
 
 [Components]
 Name: "app"; Description: "AlphaNumeric Pattern Series Generator (Standalone App — Embedded Runtime)"; Types: standard full custom; Flags: fixed
-Name: "vcredist"; Description: "Check & Auto-Install Microsoft VC++ 2015-2022 x64 Runtime (if missing)"; Types: standard full custom
+Name: "vcredist"; Description: "Check & Auto-Install Microsoft VC++ 2015-2022 {#TargetArch} Runtime (if missing)"; Types: standard full custom
 Name: "source"; Description: "Include Complete Source Code & Automated Tests (in source subfolder)"; Types: full
 Name: "python_deps"; Description: "Check & Auto-Install Python 3.13 + PySide6 & Pip Packages (for Source Code)"; Types: full
 
@@ -99,7 +114,9 @@ begin
   Result := FileExists(ExpandConstant('{sys}\vcruntime140.dll'));
   if not Result then
   begin
-    if RegQueryDWordValue(HKLM, 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64', 'Installed', InstalledVal) then
+    if RegQueryDWordValue(HKLM, 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\ARM64', 'Installed', InstalledVal) then
+      Result := (InstalledVal = 1)
+    else if RegQueryDWordValue(HKLM, 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64', 'Installed', InstalledVal) then
       Result := (InstalledVal = 1);
   end;
 end;

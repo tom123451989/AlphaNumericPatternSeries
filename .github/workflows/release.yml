@@ -73,6 +73,70 @@ jobs:
             dist/AlphaNumericPatternSeries_Portable_Win64.zip
             dist/AlphaNumericPatternSeries.exe
 
+  build-windows-arm64:
+    name: Build Windows ARM64 Installer
+    runs-on: windows-11-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13 (ARM64)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          architecture: 'arm64'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller pytest
+
+      - name: Run automated tests (Headless Qt)
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: pytest -v
+
+      - name: Build standalone Windows ARM64 EXE with PyInstaller
+        run: |
+          pyinstaller --noconfirm --name "AlphaNumericPatternSeries_ARM64" --windowed --onefile ^
+            --icon "assets/app_icon.ico" ^
+            --add-data "assets/app_icon.ico;assets" ^
+            --add-data "assets/app_icon.png;assets" ^
+            --add-data "assets/documentation.html;assets" ^
+            --add-data "assets/save_complete.wav;assets" ^
+            main.py
+        shell: cmd
+
+      - name: Package Portable Windows ARM64 ZIP
+        run: |
+          python -c "import zipfile; zf=zipfile.ZipFile('dist/AlphaNumericPatternSeries_Portable_WinARM64.zip','w',zipfile.ZIP_DEFLATED,compresslevel=6); zf.write('dist/AlphaNumericPatternSeries_ARM64.exe','AlphaNumericPatternSeries_ARM64.exe'); zf.write('README.md','README.md'); zf.close()"
+
+      - name: Install Inno Setup if missing & build Windows 11 ARM64 Custom Installer
+        shell: powershell
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $candidates = @(
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "C:\Program Files\Inno Setup 7\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe"
+            )
+            $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+          }
+          python build_release.py --arch arm64
+
+      - name: Upload Windows ARM64 Release Assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-arm64-installers
+          path: |
+            release/AlphaNumericPatternSeries_Setup_ARM64.exe
+            dist/AlphaNumericPatternSeries_Portable_WinARM64.zip
+            dist/AlphaNumericPatternSeries_ARM64.exe
+
   build-ubuntu:
     name: Build Ubuntu Installer (.deb & .tar.gz)
     runs-on: ubuntu-latest
@@ -263,7 +327,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [build-windows, build-ubuntu, build-macos]
+    needs: [build-windows, build-windows-arm64, build-ubuntu, build-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -281,6 +345,9 @@ jobs:
           test -f final_assets/AlphaNumericPatternSeries_Setup.exe
           test -f final_assets/AlphaNumericPatternSeries_Portable_Win64.zip
           test -f final_assets/AlphaNumericPatternSeries.exe
+          test -f final_assets/AlphaNumericPatternSeries_Setup_ARM64.exe
+          test -f final_assets/AlphaNumericPatternSeries_Portable_WinARM64.zip
+          test -f final_assets/AlphaNumericPatternSeries_ARM64.exe
           ls final_assets/AlphaNumericPatternSeries_*_Ubuntu_amd64.deb
           test -f final_assets/AlphaNumericPatternSeries_Portable_Ubuntu_x64.tar.gz
           test -f final_assets/AlphaNumericPatternSeries_macOS_Installer.dmg
@@ -296,7 +363,8 @@ jobs:
             **Developer:** Chotu TPP
 
             ### Available Installers
-            - **Windows:** `AlphaNumericPatternSeries_Setup.exe` (Native Setup Installer) or `AlphaNumericPatternSeries_Portable_Win64.zip`
+            - **Windows (x64):** `AlphaNumericPatternSeries_Setup.exe` (Native Setup Installer) or `AlphaNumericPatternSeries_Portable_Win64.zip`
+            - **Windows (ARM64 / Snapdragon):** `AlphaNumericPatternSeries_Setup_ARM64.exe` (Native ARM64 Setup Installer) or `AlphaNumericPatternSeries_Portable_WinARM64.zip`
             - **Ubuntu / Debian Linux:** `AlphaNumericPatternSeries_*_Ubuntu_amd64.deb` (`sudo apt install ./AlphaNumericPatternSeries_*_Ubuntu_amd64.deb`) or `AlphaNumericPatternSeries_Portable_Ubuntu_x64.tar.gz`
             - **macOS:** `AlphaNumericPatternSeries_macOS_Installer.dmg` (Drag to Applications) or `AlphaNumericPatternSeries_Portable_macOS.zip`
           files: final_assets/*

@@ -26,11 +26,21 @@ class GenerationWorker(QThread):
     finished = Signal(object)          # codes sequence (list or VirtualCodesSequence)
     error = Signal(str)
 
-    def __init__(self, start_value: str, count: int, num_cores: int = 1, parent=None):
+    def __init__(
+        self,
+        start_value: str,
+        count: int,
+        num_cores: int = 1,
+        mode: str = "alpha_bijective",
+        stride: int = 1,
+        parent=None,
+    ):
         super().__init__(parent)
         self.start_value = start_value
         self.count = int(count)
         self.num_cores = max(1, num_cores)
+        self.mode = (mode or "alpha_bijective").strip().lower()
+        self.stride = max(1, int(stride or 1))
         self._is_cancelled = False
 
     def cancel(self):
@@ -38,14 +48,17 @@ class GenerationWorker(QThread):
 
     def run(self):
         try:
-            prefix, suffix = split_start_code(self.start_value)
-            start_num = letters_to_number(suffix)
+            from core.sequence_generator import (
+                VirtualCodesSequence,
+                split_code_for_mode,
+            )
+
+            prefix, suffix = split_code_for_mode(self.start_value, self.mode)
             total = self.count
 
-            # Massive datasets (> 250,000 up to Billions, Trillions, Quadrillions & beyond):
-            # Instant O(1) virtual representation with zero memory overhead
+            # Massive datasets (> 250,000) or non-classic modes/strides:
+            # use VirtualCodesSequence (or direct fast list <= 250k for non-classic modes)
             if total > 250_000:
-                from core.sequence_generator import VirtualCodesSequence
                 steps = 5
                 for s in range(1, steps + 1):
                     if self._is_cancelled:
@@ -55,8 +68,24 @@ class GenerationWorker(QThread):
                     self.msleep(2)
 
                 if not self._is_cancelled:
-                    self.finished.emit(VirtualCodesSequence(self.start_value, total))
+                    self.finished.emit(
+                        VirtualCodesSequence(self.start_value, total, mode=self.mode, stride=self.stride)
+                    )
                 return
+
+            if self.mode != "alpha_bijective" or self.stride != 1:
+                codes = generate_sequence_codes(
+                    self.start_value,
+                    total,
+                    mode=self.mode,
+                    stride=self.stride,
+                )
+                if not self._is_cancelled:
+                    self.progress.emit(total, total)
+                    self.finished.emit(codes)
+                return
+
+            start_num = letters_to_number(suffix)
 
             # Multi-core parallel processing across dedicated CPU cores (20,000 to 250,000)
             if self.num_cores > 1 and total >= 20_000 and not self._is_cancelled:
@@ -140,6 +169,8 @@ class DatabaseSaveWorker(QThread):
         last_sequence: str,
         entries_data: Iterable[Tuple[int, str, str]],
         mantra_text: str = "",
+        progression_mode: str = "alpha_bijective",
+        stride: int = 1,
         parent=None,
     ):
         super().__init__(parent)
@@ -150,6 +181,8 @@ class DatabaseSaveWorker(QThread):
         self.last_sequence = last_sequence
         self.entries_data = entries_data
         self.mantra_text = mantra_text
+        self.progression_mode = progression_mode
+        self.stride = max(1, int(stride or 1))
 
     def run(self):
         try:
@@ -164,6 +197,8 @@ class DatabaseSaveWorker(QThread):
                 entries_data=self.entries_data,
                 mantra_text=self.mantra_text,
                 progress_callback=on_progress,
+                progression_mode=self.progression_mode,
+                stride=self.stride,
             )
             self.finished.emit(batch_id)
         except Exception as exc:
@@ -360,6 +395,9 @@ class SeriesExportWorker(QThread):
         mantra: str,
         file_path: str,
         fmt: str = "txt",
+        compress_gzip: bool = False,
+        split_max_rows: int = 0,
+        write_sha256: bool = False,
         parent=None,
     ):
         super().__init__(parent)
@@ -369,10 +407,65 @@ class SeriesExportWorker(QThread):
         self.mantra = mantra
         self.file_path = file_path
         self.fmt = fmt
+        self.compress_gzip = bool(compress_gzip) or file_path.lower().endswith(".gz")
+        self.split_max_rows = max(0, int(split_max_rows or 0))
+        self.write_sha256 = bool(write_sha256)
         self._is_cancelled = False
 
     def cancel(self):
         self._is_cancelled = True
+
+    def _open_part_stream(self, path: str):
+        import gzip
+
+        if self.compress_gzip or path.lower().endswith(".gz"):
+            return gzip.open(path, "wt", encoding="utf-8-sig" if self.fmt == "csv" else "utf-8", newline="")
+        io_buf_bytes = 1024 * 1024
+        return open(
+            path,
+            "w",
+            encoding="utf-8-sig" if self.fmt == "csv" else "utf-8",
+            newline="" if self.fmt == "csv" else None,
+            buffering=io_buf_bytes,
+        )
+
+    def _part_path(self, part_idx: int) -> str:
+        import os
+
+        if self.split_max_rows <= 0:
+            if self.compress_gzip and not self.file_path.lower().endswith(".gz"):
+                return f"{self.file_path}.gz"
+            return self.file_path
+        base = self.file_path
+        is_gz = base.lower().endswith(".gz") or self.compress_gzip
+        if base.lower().endswith(".gz"):
+            base = base[:-3]
+        stem, ext = os.path.splitext(base)
+        gz_sfx = ".gz" if is_gz else ""
+        return f"{stem}_part_{part_idx:04d}{ext}{gz_sfx}"
+
+    def _write_sha256_manifest(self, paths: List[str]) -> None:
+        import hashlib
+        import os
+
+        if not paths:
+            return
+        manifest_path = f"{self._part_path(1) if len(paths) > 1 else paths[0]}.sha256"
+        if len(paths) > 1:
+            base = self.file_path[:-3] if self.file_path.lower().endswith(".gz") else self.file_path
+            manifest_path = f"{base}.sha256"
+        with open(manifest_path, "w", encoding="utf-8") as mf:
+            for p in paths:
+                if not os.path.isfile(p):
+                    continue
+                h = hashlib.sha256()
+                with open(p, "rb") as rf:
+                    while True:
+                        blk = rf.read(65_536)
+                        if not blk:
+                            break
+                        h.update(blk)
+                mf.write(f"{h.hexdigest()}  {os.path.basename(p)}\n")
 
     def run(self):
         import csv
@@ -381,66 +474,89 @@ class SeriesExportWorker(QThread):
         try:
             written = 0
             step = max(2_000, min(50_000, (self.total // 100) or 1))
-            io_buf_bytes = 1024 * 1024
-            chunk_lines: List[str] = []
+            dumps = json.dumps
+            part_idx = 1
+            part_rows = 0
+            part_paths: List[str] = []
 
-            if self.fmt == "csv":
-                with open(self.file_path, "w", encoding="utf-8-sig", newline="", buffering=io_buf_bytes) as f:
-                    writer = csv.writer(f)
+            def _open_new_part():
+                nonlocal part_rows
+                p = self._part_path(part_idx)
+                part_paths.append(p)
+                part_rows = 0
+                fh = self._open_part_stream(p)
+                writer = None
+                if self.fmt == "csv":
+                    writer = csv.writer(fh)
                     writer.writerow(["Sequence", "Formatted Expression"])
-                    rows_batch = []
-                    for entry_num, seq, expr in self.entries_iter:
-                        if self._is_cancelled:
-                            break
-                        rows_batch.append((seq, expr))
-                        written += 1
-                        if len(rows_batch) >= 4096:
-                            writer.writerows(rows_batch)
-                            rows_batch.clear()
-                        if written % step == 0 or written == self.total:
-                            self.progress.emit(written, self.total)
-                    if rows_batch and not self._is_cancelled:
-                        writer.writerows(rows_batch)
-            elif self.fmt == "jsonl":
-                dumps = json.dumps
-                with open(self.file_path, "w", encoding="utf-8", buffering=io_buf_bytes) as f:
-                    for entry_num, seq, expr in self.entries_iter:
-                        if self._is_cancelled:
-                            break
-                        chunk_lines.append(
+                elif self.fmt == "txt":
+                    fh.write(f"AlphaNumeric Pattern Series - Starting Value: {self.start_val}\n")
+                    if self.mantra:
+                        fh.write(f"Mantra or Doc Text: {self.mantra}\n")
+                    fh.write(f"Total Exported Entries: {self.total:,}\n")
+                    fh.write("Sequence\tFormatted Expression\n")
+                    fh.write("=" * 100 + "\n")
+                return fh, writer
+
+            fh, writer = _open_new_part()
+            buf_rows: List[Tuple[str, str]] = []
+            buf_lines: List[str] = []
+
+            def _flush_buffers():
+                if self.fmt == "csv" and buf_rows and writer is not None:
+                    writer.writerows(buf_rows)
+                    buf_rows.clear()
+                elif buf_lines:
+                    fh.write("\n".join(buf_lines) + "\n")
+                    buf_lines.clear()
+
+            try:
+                for entry_num, seq, expr in self.entries_iter:
+                    if self._is_cancelled:
+                        break
+                    if self.fmt == "csv":
+                        buf_rows.append((seq, expr))
+                        if len(buf_rows) >= 4096:
+                            _flush_buffers()
+                    elif self.fmt == "jsonl":
+                        buf_lines.append(
                             dumps({"entry": entry_num, "sequence": seq, "expression": expr}, ensure_ascii=False)
                         )
-                        written += 1
-                        if len(chunk_lines) >= 4096:
-                            f.write("\n".join(chunk_lines) + "\n")
-                            chunk_lines.clear()
-                        if written % step == 0 or written == self.total:
-                            self.progress.emit(written, self.total)
-                    if chunk_lines and not self._is_cancelled:
-                        f.write("\n".join(chunk_lines) + "\n")
-            else:
-                with open(self.file_path, "w", encoding="utf-8", buffering=io_buf_bytes) as f:
-                    f.write(f"AlphaNumeric Pattern Series - Starting Value: {self.start_val}\n")
-                    if self.mantra:
-                        f.write(f"Mantra or Doc Text: {self.mantra}\n")
-                    f.write(f"Total Exported Entries: {self.total:,}\n")
-                    f.write("Sequence\tFormatted Expression\n")
-                    f.write("=" * 100 + "\n")
-                    for entry_num, seq, expr in self.entries_iter:
-                        if self._is_cancelled:
-                            break
-                        chunk_lines.append(f"{seq}\t{expr}")
-                        written += 1
-                        if len(chunk_lines) >= 4096:
-                            f.write("\n".join(chunk_lines) + "\n")
-                            chunk_lines.clear()
-                        if written % step == 0 or written == self.total:
-                            self.progress.emit(written, self.total)
-                    if chunk_lines and not self._is_cancelled:
-                        f.write("\n".join(chunk_lines) + "\n")
+                        if len(buf_lines) >= 4096:
+                            _flush_buffers()
+                    else:
+                        buf_lines.append(f"{seq}\t{expr}")
+                        if len(buf_lines) >= 4096:
+                            _flush_buffers()
+
+                    written += 1
+                    part_rows += 1
+                    if written % step == 0 or written == self.total:
+                        self.progress.emit(written, self.total)
+
+                    if (
+                        self.split_max_rows > 0
+                        and part_rows >= self.split_max_rows
+                        and written < self.total
+                        and not self._is_cancelled
+                    ):
+                        _flush_buffers()
+                        fh.close()
+                        part_idx += 1
+                        fh, writer = _open_new_part()
+
+                if not self._is_cancelled:
+                    _flush_buffers()
+            finally:
+                try:
+                    fh.close()
+                except Exception:
+                    pass
 
             if not self._is_cancelled:
-                self.finished.emit(written, self.file_path, self.fmt)
+                if self.write_sha256:
+                    self._write_sha256_manifest(part_paths)
+                self.finished.emit(written, part_paths[0] if part_paths else self.file_path, self.fmt)
         except Exception as exc:
             self.error.emit(str(exc))
 
@@ -537,24 +653,39 @@ class ReleaseCheckWorker(QThread):
         return tuple(parts)
 
     @staticmethod
-    def select_platform_asset(assets: list, platform: Optional[str] = None) -> Tuple[str, str, int]:
-        """Select best matching installer (url, filename, size_bytes) from GitHub Release assets."""
+    def select_platform_asset(
+        assets: list,
+        platform: Optional[str] = None,
+        machine: Optional[str] = None,
+    ) -> Tuple[str, str, int]:
+        """Select best matching installer (url, filename, size_bytes) for OS & CPU architecture."""
+        import platform as _plat
         import sys
 
         plat = (platform or sys.platform).lower()
+        mach = (machine if machine is not None else (_plat.machine() or "")).strip().lower()
+        is_arm64 = mach in ("arm64", "aarch64")
         items = [a for a in (assets or []) if isinstance(a, dict) and a.get("browser_download_url")]
         if not items:
             return "", "", 0
 
         if plat.startswith("win"):
-            prefs = ("setup.exe", ".exe", "win64.zip")
+            if is_arm64:
+                prefs = ("setup_arm64.exe", "arm64.exe", "winarm64.zip", "arm64.zip", "setup.exe", ".exe")
+                filtered = items
+            else:
+                prefs = ("setup.exe", ".exe", "win64.zip")
+                non_arm = [a for a in items if "arm64" not in str(a.get("name", "")).lower()]
+                filtered = non_arm or items
         elif plat == "darwin":
             prefs = (".dmg", "macos.zip", ".zip")
+            filtered = items
         else:
             prefs = (".deb", ".tar.gz", "ubuntu")
+            filtered = items
 
         for pat in prefs:
-            for asset in items:
+            for asset in filtered:
                 name_low = str(asset.get("name", "")).lower()
                 if name_low.endswith(pat) or pat in name_low:
                     return (
@@ -562,7 +693,7 @@ class ReleaseCheckWorker(QThread):
                         str(asset.get("name", "")),
                         int(asset.get("size", 0) or 0),
                     )
-        first = items[0]
+        first = filtered[0]
         return (
             str(first.get("browser_download_url", "")),
             str(first.get("name", "")),
@@ -571,12 +702,13 @@ class ReleaseCheckWorker(QThread):
 
     def run(self):
         import json
+        import platform as _plat
         import urllib.request
 
         try:
             req = urllib.request.Request(
                 self.api_url,
-                headers={"User-Agent": "AlphaNumericPatternSeries/4.0", "Accept": "application/vnd.github+json"},
+                headers={"User-Agent": "AlphaNumericPatternSeries/5.0", "Accept": "application/vnd.github+json"},
             )
             with urllib.request.urlopen(req, timeout=8) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
@@ -584,7 +716,10 @@ class ReleaseCheckWorker(QThread):
             latest_tag = data.get("tag_name", "")
             latest_ver = self._parse_semver(latest_tag)
             current_ver = self._parse_semver(self.current_version)
-            inst_url, inst_name, inst_size = self.select_platform_asset(data.get("assets", []))
+            inst_url, inst_name, inst_size = self.select_platform_asset(
+                data.get("assets", []),
+                machine=_plat.machine(),
+            )
             self.finished.emit({
                 "latest_tag": latest_tag,
                 "current_version": self.current_version,
@@ -871,6 +1006,7 @@ class StartupHydrationWorker(QThread):
     def run(self):
         try:
             notes = self.db_manager.get_notes()
+            checkpoint = self.db_manager.get_auto_checkpoint()
             latest_batch = self.db_manager.get_latest_batch()
             codes = None
             if latest_batch:
@@ -879,6 +1015,80 @@ class StartupHydrationWorker(QThread):
                 "batch": latest_batch,
                 "codes": codes,
                 "notes": notes,
+                "checkpoint": checkpoint,
+            })
+        except Exception as exc:
+            self.error.emit(str(exc))
+
+
+class ChainAuditWorker(QThread):
+    """
+    Background worker that verifies batch sequence parity and consecutive chain
+    linkage across active DB + archived chunks.
+    """
+
+    progress = Signal(int, int, str)
+    finished = Signal(object)
+    error = Signal(str)
+
+    def __init__(self, db_manager: DatabaseManager, include_shards: bool = True, parent=None):
+        super().__init__(parent)
+        self.db_manager = db_manager
+        self.include_shards = include_shards
+
+    def run(self):
+        try:
+            res = self.db_manager.audit_chain_continuity(
+                include_shards=self.include_shards,
+                progress_callback=lambda cur, tot, msg: self.progress.emit(cur, tot, msg),
+            )
+            self.finished.emit(res)
+        except Exception as exc:
+            self.error.emit(str(exc))
+
+
+class BenchmarkWorker(QThread):
+    """
+    Runs a quick 1-core vs selected-N-cores throughput benchmark (entries/sec) off the GUI thread.
+    """
+
+    finished = Signal(object)  # {"single_rate": float, "multi_rate": float, "cores": int}
+    error = Signal(str)
+
+    def __init__(self, cores: int, parent=None):
+        super().__init__(parent)
+        self.cores = max(1, int(cores))
+
+    def run(self):
+        import time
+        from concurrent.futures import ProcessPoolExecutor
+        from core.sequence_generator import generate_chunk_worker, generate_sequence_codes, letters_to_number
+
+        try:
+            bench_n = 60_000
+            t0 = time.perf_counter()
+            generate_sequence_codes("BENCH1A", bench_n)
+            dt1 = max(0.001, time.perf_counter() - t0)
+            single_rate = bench_n / dt1
+
+            multi_rate = single_rate
+            if self.cores > 1:
+                t1 = time.perf_counter()
+                start_num = letters_to_number("A")
+                chunk = bench_n // self.cores
+                tasks = [
+                    ("BENCH1", start_num, i * chunk + 1, bench_n if i == self.cores - 1 else (i + 1) * chunk)
+                    for i in range(self.cores)
+                ]
+                with ProcessPoolExecutor(max_workers=self.cores) as ex:
+                    list(ex.map(generate_chunk_worker, tasks))
+                dt2 = max(0.001, time.perf_counter() - t1)
+                multi_rate = bench_n / dt2
+
+            self.finished.emit({
+                "single_rate": single_rate,
+                "multi_rate": multi_rate,
+                "cores": self.cores,
             })
         except Exception as exc:
             self.error.emit(str(exc))
