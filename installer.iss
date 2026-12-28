@@ -2,7 +2,7 @@
 ; Inno Setup 7 Configuration Script (Includes Components, Source Code, & Dependency Auto-Installer)
 
 #define MyAppName "AlphaNumeric Pattern Series Generator"
-#define MyAppVersion "6.0.0"
+#define MyAppVersion "6.0.1"
 #define MyAppPublisher "Chotu TPP"
 #define MyAppExeName "AlphaNumericPatternSeries.exe"
 #define MyAppId "{{D377A37-9421-4DB3-A500-481E8CA10B1A}"
@@ -226,23 +226,25 @@ begin
   end;
 end;
 
-function GetUninstallString: string;
+procedure TryUninstallScope(RootKey: Integer; const RegKey: string);
 var
-  RegKey: string;
   Val: string;
+  ResultCode: Integer;
 begin
-  Result := '';
-  RegKey := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\' + ExpandConstant('{#MyAppId}') + '_is1';
-  if RegQueryStringValue(HKCU, RegKey, 'UninstallString', Val) then
-    Result := Val
-  else if RegQueryStringValue(HKLM, RegKey, 'UninstallString', Val) then
-    Result := Val;
+  if RegQueryStringValue(RootKey, RegKey, 'UninstallString', Val) then
+  begin
+    Val := RemoveQuotes(Val);
+    if FileExists(Val) then
+      Exec(Val, '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end;
+  if RegKeyExists(RootKey, RegKey) then
+    RegDeleteKeyIncludingSubkeys(RootKey, RegKey);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   DbFile, WalFile, ShmFile: string;
-  UninstStr, PsArgs: string;
+  RegKey, PsArgs: string;
   ResultCode: Integer;
   NeedVC, NeedPyDeps: Boolean;
 begin
@@ -251,16 +253,12 @@ begin
     // Step 1: Ensure any running instance of the application is closed
     Exec('taskkill.exe', '/f /im {#MyAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 
-    // Step 2: Silently uninstall any previously installed version to clean up old binaries/shortcuts
-    UninstStr := GetUninstallString;
-    if UninstStr <> '' then
-    begin
-      UninstStr := RemoveQuotes(UninstStr);
-      if FileExists(UninstStr) then
-      begin
-        Exec(UninstStr, '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-      end;
-    end;
+    // Step 2: Silently uninstall all previously installed scopes (HKCU/HKLM 64-bit & 32-bit WOW6432Node)
+    RegKey := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\' + ExpandConstant('{#MyAppId}') + '_is1';
+    TryUninstallScope(HKCU64, RegKey);
+    TryUninstallScope(HKCU32, RegKey);
+    TryUninstallScope(HKLM64, RegKey);
+    TryUninstallScope(HKLM32, RegKey);
 
     // Step 3: Handle database retention or deletion according to user selection
     if (DatabasePage <> nil) and (DatabasePage.SelectedValueIndex = 1) then

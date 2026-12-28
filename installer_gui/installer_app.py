@@ -10,11 +10,12 @@ Architecture:
 """
 
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
 import time
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import (
     QEasingCurve,
@@ -253,6 +254,233 @@ def existing_database_exists() -> bool:
     return os.path.isfile(db_file)
 
 
+UNINSTALL_SUBPATH = r"Software\Microsoft\Windows\CurrentVersion\Uninstall"
+APP_UNINSTALL_KEY = "{D377A37-9421-4DB3-A500-481E8CA10B1A}_is1"
+APP_DISPLAY_PREFIX = "AlphaNumeric Pattern Series Generator"
+
+
+def _extract_exe_from_uninstall_cmd(raw: str) -> str:
+    txt = str(raw or "").strip()
+    if not txt:
+        return ""
+    if txt.startswith('"'):
+        end_q = txt.find('"', 1)
+        return txt[1:end_q].strip() if end_q > 1 else txt.strip('"')
+    exe_idx = txt.lower().find(".exe")
+    if exe_idx >= 0:
+        return txt[: exe_idx + 4].strip()
+    return txt.split()[0]
+
+
+def find_previous_uninstall_entries(
+    target_key: str = APP_UNINSTALL_KEY,
+    display_prefix: str = APP_DISPLAY_PREFIX,
+) -> List[Dict[str, Any]]:
+    """
+    Scan ALL 4 Windows registry Uninstall views (HKCU 64/32 + HKLM 64/32) so
+    legacy 32-bit/All-Users (e.g. v4.0.0 under HKLM WOW6432Node) and Current-User
+    (v5.x/v6.x under HKCU) installations are all detected reliably.
+    """
+    if sys.platform != "win32":
+        return []
+    import winreg
+
+    scopes = (
+        ("HKCU", 64, winreg.HKEY_CURRENT_USER, winreg.KEY_WOW64_64KEY),
+        ("HKCU", 32, winreg.HKEY_CURRENT_USER, winreg.KEY_WOW64_32KEY),
+        ("HKLM", 64, winreg.HKEY_LOCAL_MACHINE, winreg.KEY_WOW64_64KEY),
+        ("HKLM", 32, winreg.HKEY_LOCAL_MACHINE, winreg.KEY_WOW64_32KEY),
+    )
+    found: List[Dict[str, Any]] = []
+    seen = set()
+
+    for hive_name, wow_bits, hkey_root, wow_flag in scopes:
+        try:
+            parent = winreg.OpenKey(hkey_root, UNINSTALL_SUBPATH, 0, winreg.KEY_READ | wow_flag)
+        except OSError:
+            continue
+        try:
+            idx = 0
+            while True:
+                try:
+                    sub_name = winreg.EnumKey(parent, idx)
+                    idx += 1
+                except OSError:
+                    break
+                matches_key = sub_name.lower() == target_key.lower()
+                try:
+                    sub_key = winreg.OpenKey(parent, sub_name, 0, winreg.KEY_READ | wow_flag)
+                except OSError:
+                    continue
+                try:
+                    disp_name = ""
+                    disp_ver = ""
+                    uninst_cmd = ""
+                    try:
+                        disp_name = str(winreg.QueryValueEx(sub_key, "DisplayName")[0] or "")
+                    except OSError:
+                        pass
+                    if not matches_key and not disp_name.startswith(display_prefix):
+                        continue
+                    try:
+                        disp_ver = str(winreg.QueryValueEx(sub_key, "DisplayVersion")[0] or "")
+                    except OSError:
+                        pass
+                    try:
+                        uninst_cmd = str(winreg.QueryValueEx(sub_key, "UninstallString")[0] or "")
+                    except OSError:
+                        pass
+                    sig = (hive_name, wow_bits, sub_name.lower())
+                    if sig in seen:
+                        continue
+                    seen.add(sig)
+                    found.append(
+                        {
+                            "hive": hive_name,
+                            "wow_bits": wow_bits,
+                            "subkey": sub_name,
+                            "display_name": disp_name,
+                            "display_version": disp_ver,
+                            "uninstall_exe": _extract_exe_from_uninstall_cmd(uninst_cmd),
+                        }
+                    )
+                finally:
+                    winreg.CloseKey(sub_key)
+        finally:
+            winreg.CloseKey(parent)
+    return found
+
+
+def _run_elevated_cleanup_script(commands: List[str]) -> None:
+    """Execute privileged HKLM uninstaller/registry cleanup in a single UAC step if needed."""
+    if sys.platform != "win32" or not commands:
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    is_admin = False
+    try:
+        is_admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        is_admin = False
+
+    fd, cmd_path = tempfile.mkstemp(prefix="anps_clean_", suffix=".cmd")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write("@echo off\n")
+            for line in commands:
+                fh.write(line + "\n")
+
+        if is_admin:
+            subprocess.run(
+                ["cmd.exe", "/c", cmd_path],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+                check=False,
+            )
+            return
+
+        class SHELLEXECUTEINFO(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("fMask", ctypes.c_ulong),
+                ("hwnd", wintypes.HWND),
+                ("lpVerb", wintypes.LPCWSTR),
+                ("lpFile", wintypes.LPCWSTR),
+                ("lpParameters", wintypes.LPCWSTR),
+                ("lpDirectory", wintypes.LPCWSTR),
+                ("nShow", ctypes.c_int),
+                ("hInstApp", wintypes.HINSTANCE),
+                ("lpIDList", ctypes.c_void_p),
+                ("lpClass", wintypes.LPCWSTR),
+                ("hkeyClass", wintypes.HKEY),
+                ("dwHotKey", wintypes.DWORD),
+                ("hIcon", wintypes.HANDLE),
+                ("hProcess", wintypes.HANDLE),
+            ]
+
+        SEE_MASK_NOCLOSEPROCESS = 0x00000040
+        sei = SHELLEXECUTEINFO()
+        sei.cbSize = ctypes.sizeof(SHELLEXECUTEINFO)
+        sei.fMask = SEE_MASK_NOCLOSEPROCESS
+        sei.lpVerb = "runas"
+        sei.lpFile = "cmd.exe"
+        sei.lpParameters = f'/c "{cmd_path}"'
+        sei.nShow = 0  # SW_HIDE
+        if ctypes.windll.shell32.ShellExecuteExW(ctypes.byref(sei)) and sei.hProcess:
+            ctypes.windll.kernel32.WaitForSingleObject(sei.hProcess, 60_000)
+            ctypes.windll.kernel32.CloseHandle(sei.hProcess)
+    except Exception:
+        pass
+    finally:
+        try:
+            if os.path.isfile(cmd_path):
+                os.remove(cmd_path)
+        except Exception:
+            pass
+
+
+def cleanup_previous_installations(entries: Optional[List[Dict[str, Any]]] = None) -> int:
+    """
+    Silently uninstall and remove ALL prior registry/binary instances (HKCU64, HKCU32,
+    HKLM64, HKLM32) without touching user SQLite databases in %LOCALAPPDATA%.
+    Returns the number of prior registry entries targeted for cleanup.
+    """
+    if sys.platform != "win32":
+        return 0
+    import winreg
+
+    targets = find_previous_uninstall_entries() if entries is None else entries
+    if not targets:
+        return 0
+
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    subprocess.run(
+        ["taskkill.exe", "/f", "/im", "AlphaNumericPatternSeries.exe"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=creationflags,
+        check=False,
+    )
+
+    seen_exes = set()
+    hklm_commands: List[str] = []
+
+    for item in targets:
+        exe = str(item.get("uninstall_exe") or "").strip()
+        hive = item.get("hive")
+        wow_bits = int(item.get("wow_bits") or 64)
+        subkey = str(item.get("subkey") or "")
+
+        if hive == "HKCU":
+            if exe and exe.lower() not in seen_exes and os.path.isfile(exe):
+                seen_exes.add(exe.lower())
+                subprocess.run(
+                    [exe, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=creationflags,
+                    check=False,
+                )
+            wow_flag = winreg.KEY_WOW64_32KEY if wow_bits == 32 else winreg.KEY_WOW64_64KEY
+            try:
+                winreg.DeleteKeyEx(winreg.HKEY_CURRENT_USER, f"{UNINSTALL_SUBPATH}\\{subkey}", wow_flag, 0)
+            except OSError:
+                pass
+        elif hive == "HKLM":
+            if exe and exe.lower() not in seen_exes and os.path.isfile(exe):
+                seen_exes.add(exe.lower())
+                hklm_commands.append(f'"{exe}" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART')
+            full_reg_path = f"HKLM\\{UNINSTALL_SUBPATH}\\{subkey}"
+            hklm_commands.append(f'reg delete "{full_reg_path}" /f /reg:{wow_bits} >nul 2>&1')
+
+    if hklm_commands:
+        _run_elevated_cleanup_script(hklm_commands)
+
+    return len(targets)
+
+
 class AnimatedCheckmarkWidget(QWidget):
     """Custom vector checkmark circle with smooth stroke reveal animation."""
 
@@ -364,7 +592,9 @@ class InstallerBackendWorker(QThread):
         os.close(log_fd)
 
         try:
-            self.progress_changed.emit(6, "Preparing installation...")
+            self.progress_changed.emit(4, "Checking for previous versions...")
+            cleanup_previous_installations()
+            self.progress_changed.emit(8, "Preparing installation...")
 
             tasks: List[str] = []
             if self.create_startmenu:

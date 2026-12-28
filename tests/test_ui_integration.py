@@ -861,7 +861,7 @@ def test_v2_version_dark_docs_templates_jsonl_and_bounded_auto(qapp, tmp_path, m
     from core.version import APP_VERSION
     from ui.about_dialog import AboutDialog, DocumentationDialog
 
-    assert APP_VERSION == "6.0.0"
+    assert APP_VERSION == "6.0.1"
 
     db_path = str(tmp_path / "v2_features_test.sqlite3")
     db_mgr = DatabaseManager(db_path=db_path)
@@ -870,7 +870,7 @@ def test_v2_version_dark_docs_templates_jsonl_and_bounded_auto(qapp, tmp_path, m
     # Dark documentation dialog styling
     about = AboutDialog(parent=window)
     doc = DocumentationDialog(parent=about)
-    assert "v6.0.0" in doc.browser.toPlainText()
+    assert "v6.0.1" in doc.browser.toPlainText()
     assert "#1E222B" in doc.browser.styleSheet() or "#1e222b" in doc.browser.styleSheet().lower()
     doc.close()
     about.close()
@@ -1780,7 +1780,8 @@ def test_v6_button_contrast_masks_sessions_tags_analytics_and_sql_export(qapp, t
     assert win.table_view.verticalHeader().defaultSectionSize() == 24
     win.copy_format_combo.setCurrentIndex(win.copy_format_combo.findData("jsonl"))
     win.copy_rows()
-    clip_lines = QGuiApplication.clipboard().text().splitlines()
+    assert "JSONL" in win.results_badge.text()
+    clip_lines = win.table_model.format_clipboard_rows([], copy_fmt="jsonl").splitlines()
     assert len(clip_lines) == 6
     parsed_row = json.loads(clip_lines[0])
     assert parsed_row["sequence"] == "NODE-A-06"

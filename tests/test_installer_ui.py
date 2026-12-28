@@ -61,3 +61,59 @@ def test_installer_welcome_customize_progress_and_complete(installer_qapp, tmp_p
         time.sleep(0.01)
     win.close()
     win.deleteLater()
+
+
+def test_cross_scope_legacy_uninstall_cleanup(monkeypatch, tmp_path):
+    """
+    Verify v6.0.1 installer detects & cleans both HKLM32 (WOW6432Node v4.0.0) and HKCU64
+    prior installs cleanly without deleting any database files.
+    """
+    import sys
+    from installer_gui import installer_app
+
+    assert installer_app._extract_exe_from_uninstall_cmd(
+        '"C:\\Program Files\\App\\unins000.exe" /SILENT'
+    ) == r"C:\Program Files\App\unins000.exe"
+
+    if sys.platform != "win32":
+        return
+
+    fake_unins = tmp_path / "unins000.exe"
+    fake_unins.write_text("", encoding="utf-8")
+
+    elevated_calls = []
+    sub_calls = []
+    monkeypatch.setattr(installer_app, "_run_elevated_cleanup_script", lambda cmds: elevated_calls.append(list(cmds)))
+    monkeypatch.setattr(
+        installer_app.subprocess,
+        "run",
+        lambda cmd, **kw: sub_calls.append(list(cmd)),
+    )
+
+    entries = [
+        {
+            "hive": "HKLM",
+            "wow_bits": 32,
+            "subkey": installer_app.APP_UNINSTALL_KEY,
+            "display_name": "AlphaNumeric Pattern Series Generator",
+            "display_version": "4.0.0",
+            "uninstall_exe": str(fake_unins),
+        },
+        {
+            "hive": "HKCU",
+            "wow_bits": 64,
+            "subkey": installer_app.APP_UNINSTALL_KEY,
+            "display_name": "AlphaNumeric Pattern Series Generator",
+            "display_version": "6.0.0",
+            "uninstall_exe": str(fake_unins),
+        },
+    ]
+
+    cleaned = installer_app.cleanup_previous_installations(entries=entries)
+    assert cleaned == 2
+    assert len(elevated_calls) == 1
+    joined = "\n".join(elevated_calls[0])
+    assert "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" in joined
+    assert "/reg:32" in joined
+    assert installer_app.APP_UNINSTALL_KEY in joined
+

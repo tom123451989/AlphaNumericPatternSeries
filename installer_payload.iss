@@ -3,7 +3,7 @@
 ; engine driven silently by installer_gui/installer_app.py.
 
 #define MyAppName "AlphaNumeric Pattern Series Generator"
-#define MyAppVersion "6.0.0"
+#define MyAppVersion "6.0.1"
 #define MyAppPublisher "Chotu TPP"
 #define MyAppExeName "AlphaNumericPatternSeries.exe"
 #define MyAppUserModelID "ChotuTPP.AlphaNumericPatternSeries.App"
@@ -42,7 +42,6 @@ Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
 CloseApplications=yes
 CloseApplicationsFilter={#MyAppExeName}
 VersionInfoVersion={#MyAppVersion}.0
@@ -71,22 +70,36 @@ Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFile
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"; AppUserModelID: "{#MyAppUserModelID}"; Tasks: desktopicon
 
 [Code]
-function GetUninstallString: string;
+procedure TryUninstallScope(RootKey: Integer; const RegKey: string);
 var
-  RegKey, Val: string;
+  Val: string;
+  ResultCode: Integer;
 begin
-  Result := '';
+  if RegQueryStringValue(RootKey, RegKey, 'UninstallString', Val) then
+  begin
+    Val := RemoveQuotes(Val);
+    if FileExists(Val) then
+      Exec(Val, '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end;
+  if RegKeyExists(RootKey, RegKey) then
+    RegDeleteKeyIncludingSubkeys(RootKey, RegKey);
+end;
+
+procedure CleanupPriorInstallations;
+var
+  RegKey: string;
+begin
   RegKey := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\' + ExpandConstant('{#MyAppId}') + '_is1';
-  if RegQueryStringValue(HKCU, RegKey, 'UninstallString', Val) then
-    Result := Val
-  else if RegQueryStringValue(HKLM, RegKey, 'UninstallString', Val) then
-    Result := Val;
+  TryUninstallScope(HKCU64, RegKey);
+  TryUninstallScope(HKCU32, RegKey);
+  TryUninstallScope(HKLM64, RegKey);
+  TryUninstallScope(HKLM32, RegKey);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   DbFile, WalFile, ShmFile: string;
-  UninstStr, RetainParam: string;
+  RetainParam: string;
   ResultCode: Integer;
 begin
   if CurStep = ssInstall then
@@ -94,16 +107,8 @@ begin
     // Stop any running app process cleanly before replacing files
     Exec('taskkill.exe', '/f /im {#MyAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 
-    // Upgrade cleanup: silently remove prior installation binaries without touching DB
-    UninstStr := GetUninstallString;
-    if UninstStr <> '' then
-    begin
-      UninstStr := RemoveQuotes(UninstStr);
-      if FileExists(UninstStr) then
-      begin
-        Exec(UninstStr, '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-      end;
-    end;
+    // Upgrade cleanup: remove all prior HKCU/HKLM 64-bit and 32-bit WOW6432Node installs
+    CleanupPriorInstallations;
 
     // Optional clean-slate database wipe only when explicitly requested via /RETAINDB=0
     RetainParam := ExpandConstant('{param:RETAINDB|1}');
